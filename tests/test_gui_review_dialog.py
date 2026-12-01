@@ -345,6 +345,22 @@ def test_index_banner_explains_the_matching():
     assert ReviewDialog().index_status.text() == ""
 
 
+def test_index_banner_waits_for_listing_before_deciding_it_is_missing():
+    dialog = ReviewDialog()
+    dialog.start_scanning()
+    pending = build_pending_plan(
+        [LocalBook(book_id=1, title="The Book", authors="Jane Doe", formats=("epub",))],
+        [remote("m", "whatever.epub")],
+    )
+
+    dialog.set_plan(pending, "listing")
+    assert "Checking for a calibre index" in dialog.index_status.text()
+    assert "No calibre index" not in dialog.index_status.text()
+
+    dialog.finish_scan(indexed_plan())
+    assert "maps 1 book(s)" in dialog.index_status.text()
+
+
 # -- bulk actions run inside the open window ---------------------------------
 
 

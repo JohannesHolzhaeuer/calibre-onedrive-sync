@@ -294,6 +294,7 @@ class ReviewDialog(QDialog):
         self.status.setText(
             message or _("Scanning OneDrive… the list fills in as books are found.")
         )
+        self.index_status.setText(_("Checking for a calibre index in OneDrive…"))
         self._refresh_buttons()
 
     def set_progress(self, fraction: float, message: str = "") -> None:
@@ -339,7 +340,8 @@ class ReviewDialog(QDialog):
             self.status.setText(self._progress_message or self._progress_text(phase))
         else:
             self.status.setText(plan.summary())
-        self.index_status.setText(self._index_text(plan))
+        if phase not in {"library", "listing"}:
+            self.index_status.setText(self._index_text(plan))
         self._refresh_buttons()
 
     def finish_scan(self, plan: ReconcilePlan) -> None:
