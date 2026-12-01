@@ -151,3 +151,51 @@ def test_config_token_store(monkeypatch):
     assert store.get() == "abc"
     store.clear()
     assert store.get() == ""
+
+
+def test_library_profiles_keep_destinations_and_transfer_options_separate(prefs_backend):
+    try:
+        config.activate_library("library-a")
+        config.save_settings(
+            Settings(
+                client_id="shared-client",
+                drive_id="drive-a",
+                folder_id="folder-a",
+                folder_path="/A",
+                export_format="pdf",
+                upload_workers=5,
+            )
+        )
+        assert config.load_settings().folder_path == "/A"
+
+        config.activate_library("library-b")
+        other = config.load_settings()
+        assert other.folder_id == ""
+        assert other.folder_path == ""
+        assert other.export_format == config.DEFAULT_EXPORT_FORMAT
+        config.save_settings(
+            Settings(client_id="shared-client", drive_id="d", folder_id="b", folder_path="/B")
+        )
+
+        config.activate_library("library-a")
+        restored = config.load_settings()
+        assert restored.folder_path == "/A"
+        assert restored.export_format == "pdf"
+        assert restored.upload_workers == 5
+        config.activate_library("library-b")
+        assert config.load_settings().folder_path == "/B"
+    finally:
+        config.activate_library("")
+
+
+def test_legacy_settings_are_used_until_the_first_profile_is_saved(prefs_backend):
+    prefs_backend.set("drive_id", "legacy-drive")
+    prefs_backend.set("folder_id", "legacy-folder")
+    config.activate_library("first-library")
+    try:
+        assert config.load_settings().folder_id == "legacy-folder"
+        config.save_settings(config.load_settings())
+        config.activate_library("second-library")
+        assert config.load_settings().folder_id == ""
+    finally:
+        config.activate_library("")

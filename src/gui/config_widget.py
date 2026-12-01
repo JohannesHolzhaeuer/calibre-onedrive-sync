@@ -29,6 +29,7 @@ from ..common.config import (
     MIN_UPLOAD_WORKERS,
     ConfigTokenStore,
     Settings,
+    activate_library,
     clear_refresh_token,
     get_refresh_token,
     load_settings,
@@ -109,6 +110,11 @@ class ConfigWidget(QWidget):
             "epub_or_pdf": _("EPUB, falling back to PDF"),
             "epub": _("EPUB only"),
             "pdf": _("PDF only"),
+            "azw3": _("AZW3 only"),
+            "mobi": _("MOBI only"),
+            "fb2": _("FB2 only"),
+            "cbz": _("CBZ only"),
+            "txt": _("TXT only"),
         }
         for value in EXPORT_FORMATS:
             self.export_format.addItem(labels.get(value, value), value)
@@ -139,6 +145,17 @@ class ConfigWidget(QWidget):
         )
         auto_help.setWordWrap(True)
         layout.addWidget(auto_help)
+
+        self.remote_metadata_scan = QCheckBox(
+            _("Read embedded metadata of unmatched OneDrive books")
+        )
+        self.remote_metadata_scan.setToolTip(
+            _(
+                "Temporarily downloads unmatched EPUB/PDF files during a scan. Disable this "
+                "for slower connections or folders containing very large books."
+            )
+        )
+        layout.addWidget(self.remote_metadata_scan)
 
         self.debug = QCheckBox(_("Debug (verbose logging)"))
         layout.addWidget(self.debug)
@@ -171,6 +188,7 @@ class ConfigWidget(QWidget):
         self.export_format.setCurrentIndex(index if index >= 0 else 0)
         self.upload_workers.setValue(settings.upload_workers)
         self.auto_upload.setChecked(settings.auto_upload_new_books)
+        self.remote_metadata_scan.setChecked(settings.remote_metadata_scan)
         self.debug.setChecked(settings.debug)
         self._refresh_auth_status()
         self._refresh_folder_label()
@@ -190,6 +208,7 @@ class ConfigWidget(QWidget):
             "export_format": self.export_format.currentData() or DEFAULT_EXPORT_FORMAT,
             "upload_workers": self.upload_workers.value(),
             "auto_upload_new_books": self.auto_upload.isChecked(),
+            "remote_metadata_scan": self.remote_metadata_scan.isChecked(),
             "debug": self.debug.isChecked(),
         }
 
@@ -313,8 +332,10 @@ class ConfigWidget(QWidget):
         self.status.setStyleSheet("color: #080;" if ok else "color: #a00;")
 
 
-def open_config(parent=None) -> bool:
+def open_config(parent=None, *, library_id: str = "") -> bool:
     """Open the configuration dialog and apply on accept."""
+    if library_id:
+        activate_library(library_id)
     dialog = QDialog(parent)
     dialog.setWindowTitle(_("OneDrive Sync – Configuration"))
     layout = QVBoxLayout(dialog)

@@ -7,10 +7,12 @@ also keeps the legacy per-folder delta links so a cleared drive starts clean.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sqlite3
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 
 from .models import BookLink, ExportRecord
 
@@ -63,8 +65,14 @@ CREATE TABLE IF NOT EXISTS remote_metadata (
 """
 
 
-def default_state_path() -> str:
-    """Return ``<calibre config>/plugins/onedrive_sync/state.sqlite``."""
+def default_state_path(library_id: str = "", drive_id: str = "", folder_id: str = "") -> str:
+    """Return the SQLite path for one library and OneDrive destination.
+
+    The legacy unscoped path remains available for migrations and headless
+    callers. A complete scope gets a separate store: calibre book ids are only
+    unique inside a library, and export/import records from two folders must
+    never turn one another's files into false matches.
+    """
     base = os.environ.get("CALIBRE_CONFIG_DIRECTORY", "")
     if not base:
         try:
@@ -73,7 +81,13 @@ def default_state_path() -> str:
             base = str(config_dir)
         except Exception:  # noqa: BLE001 - headless/tests
             base = os.path.join(os.path.expanduser("~"), ".config", "calibre")
-    return os.path.join(base, "plugins", "onedrive_sync", "state.sqlite")
+    if library_id and drive_id and folder_id:
+        scope = "\0".join((str(library_id), str(drive_id), str(folder_id)))
+        digest = hashlib.sha256(scope.encode("utf-8")).hexdigest()[:24]
+        filename = f"state-{digest}.sqlite"
+    else:
+        filename = "state.sqlite"
+    return os.path.join(base, "plugins", "onedrive_sync", filename)
 
 
 class StateStore:
@@ -86,11 +100,33 @@ class StateStore:
             os.makedirs(parent, exist_ok=True)
         self._conn = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._transaction_depth = 0
         self._conn.executescript(_SCHEMA)
-        self._conn.commit()
+        self._commit()
 
     def close(self) -> None:
         self._conn.close()
+
+    def _commit(self) -> None:
+        if self._transaction_depth == 0:
+            self._conn.commit()
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Group related records into one durable SQLite transaction."""
+        outermost = self._transaction_depth == 0
+        self._transaction_depth += 1
+        try:
+            yield
+        except BaseException:
+            self._transaction_depth -= 1
+            if outermost:
+                self._conn.rollback()
+            raise
+        else:
+            self._transaction_depth -= 1
+            if outermost:
+                self._commit()
 
     def __enter__(self) -> StateStore:
         return self
@@ -110,7 +146,7 @@ class StateStore:
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (key, value),
         )
-        self._conn.commit()
+        self._commit()
 
     # -- OneDrive delta -----------------------------------------------------
 
@@ -130,7 +166,7 @@ class StateStore:
         for table in ("imported_items", "book_links", "remote_metadata", "exported_books"):
             self._conn.execute(f"DELETE FROM {table} WHERE drive_id = ?", (drive_id,))
         self._conn.execute("DELETE FROM meta WHERE key LIKE ?", (f"delta::{drive_id}::%",))
-        self._conn.commit()
+        self._commit()
 
     # -- import bookkeeping -------------------------------------------------
 
@@ -159,7 +195,7 @@ class StateStore:
             "imported_at = excluded.imported_at",
             (drive_id, item_id, name, e_tag, int(size), book_id, time.time()),
         )
-        self._conn.commit()
+        self._commit()
 
     def get_import_by_book(self, book_id: int) -> BookLink | None:
         """Return the last remote item that was imported as ``book_id``."""
@@ -198,7 +234,7 @@ class StateStore:
                 time.time(),
             ),
         )
-        self._conn.commit()
+        self._commit()
 
     def get_link(self, book_id: int) -> BookLink | None:
         row = self._conn.execute(
@@ -220,7 +256,7 @@ class StateStore:
 
     def unlink_book(self, book_id: int) -> None:
         self._conn.execute("DELETE FROM book_links WHERE book_id = ?", (int(book_id),))
-        self._conn.commit()
+        self._commit()
 
     def prune_links(self, drive_id: str, item_ids: Iterable[str]) -> list[BookLink]:
         """Drop this drive's links whose item is not in ``item_ids``.
@@ -291,17 +327,12 @@ class StateStore:
             "probed_at = excluded.probed_at",
             (drive_id, item_id, e_tag, title, authors, time.time()),
         )
-        self._conn.commit()
+        self._commit()
 
     # -- export bookkeeping -------------------------------------------------
 
-    def get_export(self, book_id: int, fmt: str) -> ExportRecord | None:
-        row = self._conn.execute(
-            "SELECT * FROM exported_books WHERE book_id = ? AND fmt = ?",
-            (book_id, fmt.lower()),
-        ).fetchone()
-        if row is None:
-            return None
+    @staticmethod
+    def _export_from_row(row) -> ExportRecord:
         return ExportRecord(
             book_id=int(row["book_id"]),
             fmt=str(row["fmt"]),
@@ -312,6 +343,18 @@ class StateStore:
             size=int(row["size"] or 0),
             local_mtime=float(row["local_mtime"] or 0.0),
         )
+
+    def get_export(self, book_id: int, fmt: str) -> ExportRecord | None:
+        row = self._conn.execute(
+            "SELECT * FROM exported_books WHERE book_id = ? AND fmt = ?",
+            (book_id, fmt.lower()),
+        ).fetchone()
+        return self._export_from_row(row) if row is not None else None
+
+    def all_exports(self) -> list[ExportRecord]:
+        """Return every export baseline used for change/conflict detection."""
+        rows = self._conn.execute("SELECT * FROM exported_books ORDER BY book_id, fmt")
+        return [self._export_from_row(row) for row in rows]
 
     def is_exported(self, book_id: int, fmt: str, local_mtime: float, size: int) -> bool:
         record = self.get_export(book_id, fmt)
@@ -346,4 +389,4 @@ class StateStore:
                 time.time(),
             ),
         )
-        self._conn.commit()
+        self._commit()

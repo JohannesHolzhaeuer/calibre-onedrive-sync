@@ -17,7 +17,9 @@ def test_do_user_config_opens_dialog(monkeypatch):
     from onedrive_sync.gui import config_widget
 
     parents = []
-    monkeypatch.setattr(config_widget, "open_config", lambda parent=None: parents.append(parent))
+    monkeypatch.setattr(
+        config_widget, "open_config", lambda parent=None, **_kwargs: parents.append(parent)
+    )
     gui = object()
     OneDriveSyncAction().do_user_config(gui)
     assert parents == [gui]

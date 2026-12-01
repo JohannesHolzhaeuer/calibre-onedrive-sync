@@ -602,6 +602,12 @@ class QTreeWidgetItem:
             return child
         return None
 
+    def setHidden(self, hidden) -> None:
+        self._hidden = bool(hidden)
+
+    def isHidden(self) -> bool:
+        return bool(getattr(self, "_hidden", False))
+
     def setExpanded(self, expanded) -> None:
         self._expanded = bool(expanded)
 
@@ -618,6 +624,7 @@ class QTreeWidget(QWidget):
         super().__init__(parent)
         self._items: list[QTreeWidgetItem] = []
         self._current: QTreeWidgetItem | None = None
+        self._widgets: dict[tuple[int, int], QWidget] = {}
         self._headers: list[str] = []
 
     def setHeaderLabels(self, labels) -> None:
@@ -625,6 +632,20 @@ class QTreeWidget(QWidget):
 
     def addTopLevelItem(self, item) -> None:
         self._items.append(item)
+
+    def insertTopLevelItem(self, index, item) -> None:
+        self._items.insert(int(index), item)
+
+    def takeTopLevelItem(self, index):
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def indexOfTopLevelItem(self, item) -> int:
+        try:
+            return self._items.index(item)
+        except ValueError:
+            return -1
 
     def topLevelItemCount(self) -> int:
         return len(self._items)
@@ -634,7 +655,14 @@ class QTreeWidget(QWidget):
 
     def clear(self) -> None:
         self._items.clear()
+        self._widgets.clear()
         self._current = None
+
+    def setItemWidget(self, item, column, widget) -> None:
+        self._widgets[(id(item), int(column))] = widget
+
+    def itemWidget(self, item, column):
+        return self._widgets.get((id(item), int(column)))
 
     def currentItem(self):
         return self._current
@@ -681,6 +709,10 @@ class QFileDialog:
     @staticmethod
     def getExistingDirectory(*_args, **_kwargs) -> str:
         return ""
+
+    @staticmethod
+    def getSaveFileName(*_args, **_kwargs):
+        return "", ""
 
 
 class _Layout:

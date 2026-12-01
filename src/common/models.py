@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 
+from .i18n import _
+
 
 @dataclass(frozen=True)
 class DriveInfo:
@@ -62,19 +64,34 @@ class SyncResult:
 
     imported: int = 0
     exported: int = 0
+    updated: int = 0
+    indexed: int = 0
     deleted: int = 0
     skipped: int = 0
     failed: int = 0
     cancelled: bool = False
     errors: list[str] = field(default_factory=list)
+    #: Stable review-row keys whose operation failed (warnings are excluded).
+    failed_keys: list[str] = field(default_factory=list)
 
     def summary(self) -> str:
         """One-line summary suitable for a dialog/status bar."""
-        prefix = "Cancelled. " if self.cancelled else ""
-        return (
-            f"{prefix}Imported {self.imported}, exported {self.exported}, "
-            f"deleted {self.deleted}, skipped {self.skipped}, failed {self.failed}."
+        prefix = _("Cancelled. ") if self.cancelled else ""
+        summary = _(
+            "Imported {imported}, exported {exported}, deleted {deleted}, "
+            "skipped {skipped}, failed {failed}."
+        ).format(
+            imported=self.imported,
+            exported=self.exported,
+            deleted=self.deleted,
+            skipped=self.skipped,
+            failed=self.failed,
         )
+        if self.updated:
+            summary += " " + _("Updated {count} from OneDrive.").format(count=self.updated)
+        if self.indexed:
+            summary += " " + _("Indexed {count} existing book(s).").format(count=self.indexed)
+        return prefix + summary
 
 
 @dataclass(frozen=True)

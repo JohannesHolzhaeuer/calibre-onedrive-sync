@@ -28,6 +28,7 @@ def test_round_trip_sorts_books_and_keeps_metadata():
     index = BookIndex(
         generated="2026-10-27T10:00:00Z",
         library="Calibre",
+        folder_id="folder",
         books=[
             IndexEntry(book_id=2, name="b.epub", item_id="i2", drive_id="d", fmt="epub", size=4),
             IndexEntry(book_id=1, name="a.pdf", item_id="i1", drive_id="d", fmt="pdf"),
@@ -40,6 +41,11 @@ def test_round_trip_sorts_books_and_keeps_metadata():
     assert [entry.book_id for entry in parsed.books] == [1, 2]
     assert parsed.generated == "2026-10-27T10:00:00Z"
     assert parsed.library == "Calibre"
+    assert parsed.folder_id == "folder"
+    assert parsed.belongs_to("Calibre", "folder")
+    assert not parsed.belongs_to("Other", "folder")
+    assert not parsed.belongs_to("Calibre", "elsewhere")
+    assert parsed.belongs_to("", "anything")
     assert parsed.entry_for(2).name == "b.epub"
     assert parsed.entry_for(2).size == 4
     assert parsed.entry_for(99) is None

@@ -8,10 +8,15 @@ uploaded, downloaded or deleted until Apply is pressed.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from qt.core import (
+    QComboBox,
     QDialog,
+    QFileDialog,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -22,6 +27,7 @@ from qt.core import (
     pyqtSignal,
 )
 
+from ..common.errors import write_error_report
 from ..common.i18n import _
 from ..common.reconcile import ReconcileEntry, ReconcilePlan
 
@@ -31,6 +37,12 @@ def _status_label(status: str) -> str:
         return _("Already linked")
     if status == "upload":
         return _("Upload to OneDrive")
+    if status == "upload_update":
+        return _("Upload calibre changes")
+    if status == "remote_changed":
+        return _("Replace with OneDrive version")
+    if status == "conflict":
+        return _("Conflict – choose a version")
     if status == "download":
         return _("Download to calibre")
     if status == "duplicate":
@@ -38,7 +50,7 @@ def _status_label(status: str) -> str:
     if status == "deleted":
         return _("Deleted from OneDrive")
     if status == "local_only":
-        return _("No EPUB/PDF")
+        return _("No supported format")
     if status == "checking":
         return _("Checking…")
     return status
@@ -69,6 +81,7 @@ class ReviewDialog(QDialog):
         super().__init__(parent)
         self.plan = plan if plan is not None else ReconcilePlan(entries=[])
         self._items: dict[str, QTreeWidgetItem] = {}
+        self._resolutions: dict[str, QComboBox] = {}
         #: Checkbox state by stable key, so a live update never loses the
         #: user's ticks or unticks.
         self._checked: dict[str, bool] = {}
@@ -78,6 +91,11 @@ class ReviewDialog(QDialog):
         #: Latest progress line from the scan; kept across plan snapshots so the
         #: status does not fall back to a generic "checking" message.
         self._progress_message = ""
+        self._filter_text = ""
+        self._filter_status = ""
+        self._failed_keys: set[str] = set()
+        self._error_summary = ""
+        self._error_details: list[str] = []
         #: Which bulk action the user asked for ("" / "apply" / "upload_all" / …).
         self._action = ""
         self._build_ui()
@@ -94,8 +112,12 @@ class ReviewDialog(QDialog):
             | Qt.WindowType.WindowMinimizeButtonHint
             | Qt.WindowType.WindowMaximizeButtonHint
         )
-        self.resize(980, 560)
+        self.resize(1100, 620)
         layout = QVBoxLayout(self)
+
+        self.context = QLabel("")
+        self.context.setWordWrap(True)
+        layout.addWidget(self.context)
 
         self.status = QLabel("")
         self.status.setWordWrap(True)
@@ -121,7 +143,32 @@ class ReviewDialog(QDialog):
         self.hint.setWordWrap(True)
         layout.addWidget(self.hint)
 
+        filters = QHBoxLayout()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText(_("Search book, filename or details…"))
+        self.search.textChanged.connect(self._on_search_changed)
+        filters.addWidget(self.search, 1)
+        self.status_filter = QComboBox()
+        self.status_filter.addItem(_("All actions"), "")
+        for status, label in (
+            ("conflict", _("Conflicts")),
+            ("upload", _("New uploads")),
+            ("upload_update", _("calibre updates")),
+            ("download", _("New downloads")),
+            ("remote_changed", _("OneDrive updates")),
+            ("matched", _("Already linked")),
+            ("duplicate", _("Duplicates")),
+            ("local_only", _("No syncable format")),
+            ("checking", _("Still checking")),
+            ("deleted", _("Deleted")),
+        ):
+            self.status_filter.addItem(label, status)
+        self.status_filter.currentIndexChanged.connect(self._on_status_filter_changed)
+        filters.addWidget(self.status_filter)
+        layout.addLayout(filters)
+
         self.tree = QTreeWidget()
+        self.tree.setSortingEnabled(True)
         self.tree.setHeaderLabels(
             [
                 "",
@@ -130,6 +177,7 @@ class ReviewDialog(QDialog):
                 _("OneDrive file"),
                 _("Details"),
                 _("Transfer"),
+                _("Choice"),
             ]
         )
         self.tree.setRootIsDecorated(False)
@@ -161,6 +209,13 @@ class ReviewDialog(QDialog):
         self.download_all_button.clicked.connect(lambda: self._request("download_all"))
         buttons.addWidget(self.download_all_button)
 
+        self.rebuild_index_button = QPushButton(_("Rebuild index"))
+        self.rebuild_index_button.setToolTip(
+            _("Link matched files and rebuild the index without uploading or deleting books.")
+        )
+        self.rebuild_index_button.clicked.connect(lambda: self._request("rebuild_index"))
+        buttons.addWidget(self.rebuild_index_button)
+
         self.clear_backup_button = QPushButton(_("Clear backup"))
         self.clear_backup_button.setToolTip(
             _("Delete every item directly in the selected OneDrive folder after a confirmation.")
@@ -170,6 +225,14 @@ class ReviewDialog(QDialog):
 
         buttons.addStretch(1)
 
+        self.retry_failed_button = QPushButton(_("Retry failed"))
+        self.retry_failed_button.setToolTip(_("Select only the failed rows and apply them again."))
+        self.retry_failed_button.clicked.connect(self._retry_failed)
+        buttons.addWidget(self.retry_failed_button)
+        self.save_errors_button = QPushButton(_("Save error report…"))
+        self.save_errors_button.clicked.connect(self._save_error_report)
+        buttons.addWidget(self.save_errors_button)
+
         self.cancel_button = QPushButton(_("Cancel"))
         self.cancel_button.clicked.connect(self.reject)
         buttons.addWidget(self.cancel_button)
@@ -178,6 +241,44 @@ class ReviewDialog(QDialog):
         self.apply_button.setEnabled(False)
         buttons.addWidget(self.apply_button)
         layout.addLayout(buttons)
+
+    def set_context(self, *, library: str, account: str, folder: str) -> None:
+        """Keep the sync source, identity and destination visible."""
+        self.context.setText(
+            _("Library: {library}  |  Account: {account}  |  OneDrive: {folder}").format(
+                library=library or _("Calibre library"),
+                account=account or _("Microsoft account"),
+                folder=folder or _("Not selected"),
+            )
+        )
+
+    def _on_search_changed(self, text) -> None:
+        self._filter_text = str(text or "").strip().casefold()
+        self._apply_filter()
+
+    def _on_status_filter_changed(self, _index) -> None:
+        self._filter_status = str(self.status_filter.currentData() or "")
+        self._apply_filter()
+
+    def _apply_filter(self) -> None:
+        if not hasattr(self, "tree"):
+            return
+        for entry in self.plan.entries:
+            item = self._items.get(entry.key)
+            if item is None:
+                continue
+            haystack = " ".join(
+                (
+                    entry.display(),
+                    entry.remote.name if entry.remote is not None else "",
+                    entry.note,
+                    _status_label(entry.status),
+                )
+            ).casefold()
+            hidden = bool(self._filter_status and entry.status != self._filter_status) or (
+                bool(self._filter_text) and self._filter_text not in haystack
+            )
+            item.setHidden(hidden)
 
     # -- live scan ----------------------------------------------------------
 
@@ -211,10 +312,27 @@ class ReviewDialog(QDialog):
         """Replace the rows with a newer scan snapshot, keeping the ticks."""
         self._remember_checks()
         self.plan = plan
-        self._items.clear()
-        self.tree.clear()
-        for entry in plan.entries:
-            self._add_entry(entry)
+        current = {entry.key for entry in plan.entries}
+        for key, item in list(self._items.items()):
+            if key in current:
+                continue
+            index = self.tree.indexOfTopLevelItem(item)
+            if index >= 0:
+                self.tree.takeTopLevelItem(index)
+            del self._items[key]
+            self._resolutions.pop(key, None)
+        for position, entry in enumerate(plan.entries):
+            item = self._items.get(entry.key)
+            if item is None:
+                self._add_entry(entry, position=position)
+                continue
+            self._update_item(item, entry)
+            if self.tree.topLevelItem(position) is not item:
+                index = self.tree.indexOfTopLevelItem(item)
+                if index >= 0:
+                    self.tree.takeTopLevelItem(index)
+                    self.tree.insertTopLevelItem(position, item)
+        self._apply_filter()
         if self._busy():
             # A running scan or transfer owns the status line; the progress
             # message is the live one, so it wins over the phase text.
@@ -281,10 +399,9 @@ class ReviewDialog(QDialog):
             ).format(count=plan.index_books)
         if plan.remote_items:
             return _(
-                "No calibre index found in this folder, so files are matched by "
-                "name only. Use Upload all to upload every book and create the "
-                "index, or Download all to import everything and clean up "
-                "duplicates afterwards."
+                "No calibre index was found in this folder, so files are "
+                "matched by saved links and metadata. Review the rows, then use "
+                "Rebuild index to keep existing files, or Upload all to add missing books."
             )
         return ""
 
@@ -336,6 +453,7 @@ class ReviewDialog(QDialog):
         labels = {
             "upload_all": _("Uploading every book to OneDrive"),
             "download_all": _("Downloading every OneDrive book"),
+            "rebuild_index": _("Rebuilding the OneDrive index"),
             "clear_backup": _("Deleting the OneDrive backup"),
             "apply": _("Applying the selected rows"),
         }
@@ -363,19 +481,67 @@ class ReviewDialog(QDialog):
 
     # -- rows ---------------------------------------------------------------
 
-    def _add_entry(self, entry: ReconcileEntry) -> None:
+    def set_failures(self, keys, summary: str, errors) -> None:
+        """Offer row-level retry and the complete diagnostics after a pass."""
+        self._failed_keys = {str(key) for key in (keys or ())}
+        self._error_summary = str(summary or "")
+        self._error_details = [str(error) for error in (errors or ())]
+        self._refresh_buttons()
+
+    def _retry_failed(self) -> None:
+        if self._busy() or not self._failed_keys:
+            return
+        selected = 0
+        for entry in self.plan.entries:
+            if not entry.selectable:
+                continue
+            checked = entry.key in self._failed_keys
+            self._items[entry.key].setCheckState(
+                0, Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+            )
+            self._checked[_stable_key(entry)] = checked
+            selected += int(checked)
+        if selected:
+            self._failed_keys.clear()
+            self._request("apply")
+
+    def _save_error_report(self) -> None:
+        if not self._error_details:
+            return
+        result = QFileDialog.getSaveFileName(
+            self, _("Save OneDrive error report"), "onedrive-sync-errors.txt", "Text files (*.txt)"
+        )
+        path = result[0] if isinstance(result, tuple) else result
+        if not path:
+            return
+        try:
+            write_error_report(path, self._error_summary, self._error_details)
+        except OSError as exc:
+            QMessageBox.warning(
+                self,
+                _("OneDrive Sync"),
+                _("Could not save the error report: {error}").format(error=exc),
+            )
+            return
+        self.status.setText(_("Error report saved to {path}").format(path=path))
+
+    @staticmethod
+    def _row_text(entry: ReconcileEntry) -> list[str]:
         local = entry.local.display() if entry.local is not None else ""
         remote = entry.remote.name if entry.remote is not None else ""
-        item = QTreeWidgetItem(
-            [
-                "",
-                _status_label(entry.status),
-                local,
-                remote,
-                _entry_details(entry),
-                entry.transfer,
-            ]
-        )
+        return [
+            "",
+            _status_label(entry.status),
+            local,
+            remote,
+            _entry_details(entry),
+            entry.transfer,
+            "",
+        ]
+
+    def _update_item(self, item: QTreeWidgetItem, entry: ReconcileEntry) -> None:
+        for column, text in enumerate(self._row_text(entry)):
+            item.setText(column, text)
         if entry.selectable:
             flags = item.flags()
             flags |= Qt.ItemFlag.ItemIsEnabled
@@ -386,8 +552,26 @@ class ReviewDialog(QDialog):
             item.setCheckState(0, Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
         else:
             item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            item.setCheckState(0, Qt.CheckState.Unchecked)
+        if entry.status != "conflict":
+            self.tree.setItemWidget(item, 6, None)
+            self._resolutions.pop(entry.key, None)
+
+    def _add_entry(self, entry: ReconcileEntry, *, position: int | None = None) -> None:
+        item = QTreeWidgetItem(self._row_text(entry))
         self._items[entry.key] = item
-        self.tree.addTopLevelItem(item)
+        if position is None:
+            self.tree.addTopLevelItem(item)
+        else:
+            self.tree.insertTopLevelItem(position, item)
+        self._update_item(item, entry)
+        if entry.status == "conflict":
+            choice = QComboBox()
+            choice.addItem(_("Skip until you choose a version"), "")
+            choice.addItem(_("Keep calibre and upload"), "upload_update")
+            choice.addItem(_("Keep OneDrive and replace calibre"), "remote_changed")
+            self.tree.setItemWidget(item, 6, choice)
+            self._resolutions[entry.key] = choice
 
     def _remember_checks(self) -> None:
         for entry in self.plan.entries:
@@ -409,7 +593,11 @@ class ReviewDialog(QDialog):
         self.apply_button.setEnabled(bool(idle and selectable))
         self.upload_all_button.setEnabled(idle)
         self.download_all_button.setEnabled(idle)
+        self.rebuild_index_button.setEnabled(idle)
         self.clear_backup_button.setEnabled(idle)
+        retryable = any(entry.key in self._failed_keys for entry in self.plan.entries)
+        self.retry_failed_button.setEnabled(idle and retryable)
+        self.save_errors_button.setEnabled(idle and bool(self._error_details))
 
     # -- result -------------------------------------------------------------
 
@@ -421,5 +609,11 @@ class ReviewDialog(QDialog):
             if item is None or not entry.selectable:
                 continue
             if item.checkState(0) == Qt.CheckState.Checked:
+                if entry.status == "conflict":
+                    resolution = self._resolutions.get(entry.key)
+                    choice = resolution.currentData() if resolution is not None else ""
+                    if choice not in {"upload_update", "remote_changed"}:
+                        continue
+                    entry = replace(entry, status=choice)
                 selected.append(entry)
         return selected

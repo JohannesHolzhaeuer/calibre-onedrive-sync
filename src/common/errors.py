@@ -38,3 +38,11 @@ class SyncError(OneDriveError):
 
 class CancelledError(OneDriveError):
     """The user cancelled a long-running sync/review operation."""
+
+
+def write_error_report(path: str, summary: str, errors: list[str]) -> None:
+    """Write the user's full diagnostic report as UTF-8 text."""
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(str(summary or "").rstrip() + "\n\n")
+        for number, message in enumerate(errors, 1):
+            handle.write(f"{number}. {message}\n")

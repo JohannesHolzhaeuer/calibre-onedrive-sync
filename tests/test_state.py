@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from onedrive_sync.common.models import BookLink, ExportRecord
 from onedrive_sync.common.state import StateStore, default_state_path
 
@@ -72,6 +74,37 @@ def test_default_state_path_uses_env(monkeypatch, tmp_path):
     monkeypatch.setenv("CALIBRE_CONFIG_DIRECTORY", str(tmp_path))
     expected = tmp_path / "plugins" / "onedrive_sync" / "state.sqlite"
     assert default_state_path() == str(expected)
+
+
+def test_scoped_state_paths_isolate_libraries_and_destinations(monkeypatch, tmp_path):
+    monkeypatch.setenv("CALIBRE_CONFIG_DIRECTORY", str(tmp_path))
+    first = default_state_path("library-a", "drive", "folder-a")
+    second = default_state_path("library-b", "drive", "folder-a")
+    other_folder = default_state_path("library-a", "drive", "folder-b")
+    assert first == default_state_path("library-a", "drive", "folder-a")
+    assert len({first, second, other_folder, default_state_path()}) == 4
+    assert first.endswith(".sqlite")
+    assert "library-a" not in first  # local paths/UUIDs are not exposed in filenames
+
+
+def test_export_records_can_be_listed_for_change_detection(tmp_path):
+    with StateStore(str(tmp_path / "state.sqlite")) as state:
+        record = ExportRecord(1, "epub", "drive", "item", "book.epub", "tag", 4, 10.0)
+        state.mark_exported(record)
+        assert state.all_exports() == [record]
+
+
+def test_a_transaction_rolls_back_related_records(tmp_path):
+    with StateStore(str(tmp_path / "state.sqlite")) as state:
+        with pytest.raises(RuntimeError):
+            with state.transaction():
+                state.link_book(BookLink(1, "drive", "item"))
+                raise RuntimeError("cancel the writes")
+        assert state.get_link(1) is None
+
+        with state.transaction():
+            state.link_book(BookLink(1, "drive", "item"))
+        assert state.get_link(1).item_id == "item"
 
 
 def test_book_links_round_trip(tmp_path):

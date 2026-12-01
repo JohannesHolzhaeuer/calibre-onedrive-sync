@@ -1359,10 +1359,11 @@ def test_review_now_remembers_the_chosen_folder(monkeypatch):
 def test_review_now_without_index_offers_clear_and_upload(monkeypatch):
     action = review_action(monkeypatch, FakeScanEngine(sample_plan(), has_index=False))
     asked = []
+    answers = iter((QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes))
     monkeypatch.setattr(
         action_mod.QMessageBox,
         "question",
-        lambda *args: asked.append(args) or QMessageBox.StandardButton.Yes,
+        lambda *args: asked.append(args) or next(answers),
     )
     started = []
 
@@ -1383,6 +1384,24 @@ def test_review_now_without_index_offers_clear_and_upload(monkeypatch):
     # The chain runs in the window the user is looking at, not after it closed.
     assert "Deleting the OneDrive backup" in dialog.status.text()
     assert not dialog.clear_backup_button.isEnabled()
+
+
+def test_review_now_without_index_can_adopt_without_clearing(monkeypatch):
+    action = review_action(monkeypatch, FakeScanEngine(sample_plan(), has_index=False))
+    monkeypatch.setattr(
+        action_mod.QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+    )
+    shown = []
+    monkeypatch.setattr(action_mod.ReviewDialog, "show", lambda dialog: shown.append(dialog))
+
+    action.review_now()
+    run_index_check(action)
+
+    assert action.gui.job_manager.jobs[-1].__class__.__name__ == "ScanJob"
+    assert shown
+    shown[0].reject()
 
 
 def test_review_now_without_index_can_be_cancelled(monkeypatch):
@@ -1553,7 +1572,7 @@ def test_prepare_engine_wires_the_sync_engine(monkeypatch, tmp_path):
     logged = []
     state_path = str(tmp_path / "state.sqlite")
     monkeypatch.setattr(action_mod, "configure_logging", lambda debug: logged.append(debug))
-    monkeypatch.setattr(action_mod, "default_state_path", lambda: state_path)
+    monkeypatch.setattr(action_mod, "default_state_path", lambda **_kwargs: state_path)
     settings = Settings(client_id="client", debug=True)
 
     assert action._prepare_engine(settings) is True
@@ -1581,7 +1600,7 @@ def test_prepare_engine_closes_a_half_built_state(monkeypatch):
             raise RuntimeError("already closed")
 
     monkeypatch.setattr(action_mod, "StateStore", lambda _path: BrokenState())
-    monkeypatch.setattr(action_mod, "default_state_path", lambda: "state.sqlite")
+    monkeypatch.setattr(action_mod, "default_state_path", lambda **_kwargs: "state.sqlite")
 
     def fail(*_args, **_kwargs):
         raise RuntimeError("engine broke")
@@ -1988,6 +2007,7 @@ def test_a_toolbar_click_installs_the_hook_and_stops_the_auto_upload(monkeypatch
 
     assert calls == ["install"]
     assert job.abort.is_set()
+    assert action._after_auto == action.review_now
 
 
 def test_review_rows_stop_the_automatic_upload_first(monkeypatch):
@@ -2009,6 +2029,8 @@ def test_review_rows_stop_the_automatic_upload_first(monkeypatch):
     action._apply_selected()
 
     assert job.abort.is_set()
+    assert action._job is None
+    action._on_auto_upload_done(job)
     assert action._job == "apply-job"
 
 
@@ -2022,6 +2044,8 @@ def test_a_bulk_action_stops_the_automatic_upload_first(monkeypatch):
     action._start_task("upload_all")
 
     assert job.abort.is_set()
+    assert action._job is None
+    action._on_auto_upload_done(job)
     assert action._job == "task-job"
 
 
@@ -2158,7 +2182,7 @@ def test_prepare_auto_engine_builds_a_private_engine(monkeypatch, tmp_path):
     logged = []
     state_path = str(tmp_path / "state.sqlite")
     monkeypatch.setattr(action_mod, "configure_logging", lambda debug: logged.append(debug))
-    monkeypatch.setattr(action_mod, "default_state_path", lambda: state_path)
+    monkeypatch.setattr(action_mod, "default_state_path", lambda **_kwargs: state_path)
 
     assert action._prepare_auto_engine(Settings(client_id="client", debug=True)) is True
 
@@ -2198,6 +2222,21 @@ def test_closing_the_automatic_state_survives_a_dead_database(monkeypatch):
     action._close_auto_state()
 
     assert action._auto_state is None
+
+
+def test_library_changed_rebinds_the_watcher_and_settings_profile(monkeypatch):
+    action = auto_action(monkeypatch)
+    old_watcher = action._auto_watcher
+    old_identity = action._library_id
+    action.gui.current_db.library_path = "D:/Another Library"
+
+    action.library_changed(None)
+
+    assert action._library_id != old_identity
+    assert not old_watcher._listening
+    assert action._auto_watcher is not old_watcher
+    assert action._auto_watcher._api is action.gui.current_db.new_api
+    assert action._after_auto is None
 
 
 def test_shutting_down_stops_watching(monkeypatch):

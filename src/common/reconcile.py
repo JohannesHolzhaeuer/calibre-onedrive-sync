@@ -15,13 +15,13 @@ from __future__ import annotations
 import os
 import re
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 
 from .i18n import _
 from .index import BookIndex
-from .models import ONEDRIVE_IDENTIFIER, RemoteItem
+from .models import ONEDRIVE_IDENTIFIER, ExportRecord, RemoteItem
 
 #: Formats calibre can normally import. Unknown files are ignored.
 IMPORT_EXTENSIONS = frozenset(
@@ -55,12 +55,15 @@ IMPORT_EXTENSIONS = frozenset(
 MATCH_THRESHOLD = 80
 
 _STATUS_ORDER = {
-    "download": 0,
-    "upload": 1,
-    "duplicate": 2,
-    "matched": 3,
-    "local_only": 4,
-    "checking": 5,
+    "conflict": 0,
+    "download": 1,
+    "remote_changed": 2,
+    "upload": 3,
+    "upload_update": 4,
+    "duplicate": 5,
+    "matched": 6,
+    "local_only": 7,
+    "checking": 8,
 }
 
 _BOOK_ID = re.compile(r"[\(\[]\s*(\d+)\s*[\)\]]\s*$")
@@ -212,6 +215,8 @@ def pick_format(formats: tuple[str, ...] | list[str], preference: str) -> str | 
         return "epub" if "epub" in available else None
     if preference == "pdf":
         return "pdf" if "pdf" in available else None
+    if preference in IMPORT_EXTENSIONS:
+        return preference if preference in available else None
     if "epub" in available:
         return "epub"
     if "pdf" in available:
@@ -230,6 +235,8 @@ class LocalBook:
     identifiers: dict[str, str] = field(default_factory=dict)
     size: int = 0
     mtime: float = 0.0
+    #: Format whose size/mtime are recorded above.
+    format: str = ""
 
     @property
     def preferred_format(self) -> str | None:
@@ -256,12 +263,19 @@ class ReconcileEntry:
 
     @property
     def selectable(self) -> bool:
-        return self.status in {"upload", "download", "duplicate"}
+        return self.status in {
+            "upload",
+            "upload_update",
+            "download",
+            "remote_changed",
+            "conflict",
+            "duplicate",
+        }
 
     @property
     def default_selected(self) -> bool:
-        # Deleting is destructive, so duplicates are offered but not pre-ticked.
-        return self.status in {"upload", "download"}
+        # Remote overwrites and conflicts need an explicit choice; deletions too.
+        return self.status in {"upload", "upload_update", "download"}
 
     @property
     def can_delete(self) -> bool:
@@ -284,6 +298,7 @@ class ReconcilePlan:
     preference: str = "epub_or_pdf"
     metadata: dict[str, tuple[str, str]] = field(default_factory=dict)
     index: BookIndex | None = None
+    exports: dict[tuple[int, str], ExportRecord] = field(default_factory=dict)
 
     @property
     def index_present(self) -> bool:
@@ -307,11 +322,18 @@ class ReconcilePlan:
             return _("Scanning OneDrive… {count} item(s) listed so far.").format(
                 count=counts["checking"]
             )
-        return (
-            f"{counts.get('matched', 0)} already matched, "
-            f"{counts.get('download', 0)} to download, "
-            f"{counts.get('upload', 0)} to upload, "
-            f"{counts.get('duplicate', 0)} duplicate(s) to remove."
+        return _(
+            "{matched} already matched, {download} to download, {upload} to upload, "
+            "{updates} local update(s), {remote_updates} remote update(s), "
+            "{conflicts} conflict(s), {duplicates} duplicate(s) to remove."
+        ).format(
+            matched=counts.get("matched", 0),
+            download=counts.get("download", 0),
+            upload=counts.get("upload", 0),
+            updates=counts.get("upload_update", 0),
+            remote_updates=counts.get("remote_changed", 0),
+            conflicts=counts.get("conflict", 0),
+            duplicates=counts.get("duplicate", 0),
         )
 
     def default_selection(self) -> list[ReconcileEntry]:
@@ -338,6 +360,7 @@ class ReconcilePlan:
             preference=self.preference,
             metadata=self.metadata,
             index=self.index,
+            exports=self.exports,
         )
 
 
@@ -412,10 +435,16 @@ def _best_book_for_remote(
     local_books: list[LocalBook],
     metadata: dict[str, tuple[str, str]],
     preference: str,
+    scorer: Callable[[RemoteItem, LocalBook], tuple[int, int]] | None = None,
 ) -> tuple[int | None, int, list[int]]:
     """Return ``(best_book_id, best_score, tied_book_ids)``."""
     scored = [
         (
+            *scorer(remote, book),
+            book.book_id,
+        )
+        if scorer is not None
+        else (
             match_score(remote, book, metadata),
             _format_rank(remote, book, preference),
             book.book_id,
@@ -432,6 +461,26 @@ def _best_book_for_remote(
     return (tied[0] if len(tied) == 1 else None), best_score, tied
 
 
+def _matched_change(
+    book: LocalBook,
+    remote: RemoteItem,
+    exports: dict[tuple[int, str], ExportRecord],
+) -> tuple[str, str]:
+    """Return ``(status, note)`` after comparing both sides with the baseline."""
+    record = exports.get((book.book_id, remote.extension))
+    if record is None or book.format != remote.extension:
+        return "", ""
+    local_changed = record.size != int(book.size) or abs(record.local_mtime - book.mtime) >= 0.001
+    remote_changed = bool(record.e_tag and remote.e_tag and record.e_tag != remote.e_tag)
+    if local_changed and remote_changed:
+        return "conflict", _("Both calibre and OneDrive changed; choose which side to keep")
+    if local_changed:
+        return "upload_update", _("calibre file changed since the last upload")
+    if remote_changed:
+        return "remote_changed", _("OneDrive file changed since it was linked")
+    return "", ""
+
+
 def build_reconcile_plan(
     local_books: list[LocalBook],
     remote_items: list[RemoteItem],
@@ -440,6 +489,7 @@ def build_reconcile_plan(
     preference: str = "epub_or_pdf",
     metadata: dict[str, tuple[str, str]] | None = None,
     index: BookIndex | None = None,
+    exports: dict[tuple[int, str], ExportRecord] | None = None,
 ) -> ReconcilePlan:
     """Compare local and remote books and assign one action per row.
 
@@ -455,6 +505,7 @@ def build_reconcile_plan(
     remotes = sorted(remotes, key=lambda item: item.name.casefold())
     links = dict(links or {})
     metadata = dict(metadata or {})
+    exports = dict(exports or {})
     explicit = _explicit_links(local_books, remotes, links)
     indexed = _index_matches(index, remotes)
 
@@ -482,6 +533,50 @@ def build_reconcile_plan(
         book_to_remote[book_id] = remote
         remote_to_book[remote.id] = book_id
 
+    # Plugin exports carry a calibre id. Resolve those filenames in one pass:
+    # this keeps the normal multi-thousand-book case out of the R×L fuzzy
+    # matcher entirely. Competing copies use the same format/name tie-break as
+    # the greedy matcher and any unresolved copies remain visible as duplicates.
+    direct_groups: dict[int, list[RemoteItem]] = {}
+    for remote in remotes:
+        if remote.id in remote_to_book:
+            continue
+        book_id, _variants = parse_book_filename(remote.name)
+        if book_id in local_by_id and book_id not in book_to_remote:
+            direct_groups.setdefault(book_id, []).append(remote)
+    direct_resolved: dict[str, int] = {}
+    for book_id, candidates in direct_groups.items():
+        candidates.sort(
+            key=lambda item: (
+                _format_rank(item, local_by_id[book_id], preference),
+                item.name.casefold(),
+                item.id,
+            )
+        )
+        for remote in candidates:
+            direct_resolved[remote.id] = book_id
+        remote = candidates[0]
+        book_to_remote[book_id] = remote
+        remote_to_book[remote.id] = book_id
+
+    # A conflict-heavy library can need several assignment rounds. Scores are
+    # immutable within this build, so cache them rather than re-normalising
+    # metadata and running SequenceMatcher for the same pair in every round.
+    score_cache: dict[tuple[str, int], int] = {}
+    rank_cache: dict[tuple[str, int], int] = {}
+
+    def score_for(remote: RemoteItem, book: LocalBook) -> int:
+        key = (remote.id, book.book_id)
+        if key not in score_cache:
+            score_cache[key] = match_score(remote, book, metadata)
+        return score_cache[key]
+
+    def rank_for(remote: RemoteItem, book: LocalBook) -> int:
+        key = (remote.id, book.book_id)
+        if key not in rank_cache:
+            rank_cache[key] = _format_rank(remote, book, preference)
+        return rank_cache[key]
+
     # Greedy automatic matching, strongest evidence first. Each remote file
     # proposes its single best still-unassigned book. Books proposed by several
     # files are resolved in favour of the stronger/format-preferred proposal,
@@ -490,10 +585,10 @@ def build_reconcile_plan(
     while True:
         proposals: dict[int, list[tuple[int, int, RemoteItem]]] = {}
         for remote in remotes:
-            if remote.id in remote_to_book:
+            if remote.id in remote_to_book or remote.id in direct_resolved:
                 continue
             scored = [
-                (match_score(remote, item, metadata), _format_rank(remote, item, preference), item)
+                (score_for(remote, item), rank_for(remote, item), item)
                 for item in local_books
                 if item.book_id not in assigned_books
             ]
@@ -535,13 +630,18 @@ def build_reconcile_plan(
                 note = _("Matched from the calibre index")
             else:
                 note = _("Matched automatically")
+            change, change_note = _matched_change(book, remote, exports)
             entries.append(
                 ReconcileEntry(
-                    key=f"matched:{book.book_id}:{remote.id}",
-                    status="matched",
+                    key=(
+                        f"matched:{book.book_id}:{remote.id}"
+                        if not change
+                        else f"{change}:{book.book_id}:{remote.id}"
+                    ),
+                    status=change or "matched",
                     local=book,
                     remote=remote,
-                    note=note,
+                    note="; ".join(part for part in (note, change_note) if part),
                 )
             )
         else:
@@ -550,16 +650,26 @@ def build_reconcile_plan(
                     key=f"upload:{book.book_id}",
                     status="upload" if has_export_format else "local_only",
                     local=book,
-                    note="" if has_export_format else _("No EPUB/PDF version"),
+                    note="" if has_export_format else _("No supported export format"),
                 )
             )
 
     for remote in remotes:
         if remote.id in used_remote_ids:
             continue
-        best_book_id, _score, tied = _best_book_for_remote(
-            remote, local_books, metadata, preference
-        )
+        if remote.id in direct_resolved:
+            best_book_id, tied = direct_resolved[remote.id], [direct_resolved[remote.id]]
+        else:
+            best_book_id, _score, tied = _best_book_for_remote(
+                remote,
+                local_books,
+                metadata,
+                preference,
+                scorer=lambda candidate, book: (
+                    score_for(candidate, book),
+                    rank_for(candidate, book),
+                ),
+            )
         if best_book_id is None and len(tied) > 1:
             best_book_id = next((book_id for book_id in tied if book_id in book_to_remote), None)
         duplicate = best_book_id is not None and best_book_id in book_to_remote
@@ -597,6 +707,7 @@ def build_reconcile_plan(
         preference=preference,
         metadata=metadata,
         index=index,
+        exports=exports,
     )
 
 

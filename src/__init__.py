@@ -39,8 +39,9 @@ class OneDriveSyncAction(InterfaceActionBase):
     def do_user_config(self, gui=None):
         """Open the configuration dialog (picked up by Preferences)."""
         from .gui.config_widget import open_config
+        from .gui.library import library_identity
 
-        open_config(parent=gui)
+        open_config(parent=gui, library_id=library_identity(gui) if gui is not None else "")
 
     def customization_help(self, gui=False):
         """Return help text so the plugin is reported as customizable.

@@ -465,7 +465,7 @@ def row_entry(book_id=1, title="The Book", status="matched", transfer="1.2 MB/s 
 
 def test_the_list_has_a_transfer_column():
     dialog = ReviewDialog()
-    assert dialog.tree._headers[-1] == "Transfer"
+    assert dialog.tree._headers[-2:] == ["Transfer", "Choice"]
 
 
 def test_a_row_shows_its_own_speed_and_time():
@@ -512,6 +512,70 @@ def test_a_transfer_snapshot_without_a_line_counts_the_finished_rows():
     dialog.set_plan(plan(), phase="transfer")
 
     assert dialog.status.text().startswith("Transferring…")
+
+
+def test_conflicts_need_an_explicit_direction():
+    entry = row_entry(status="conflict")
+    dialog = ReviewDialog(ReconcilePlan(entries=[entry]))
+    item = dialog._items[entry.key]
+    item.setCheckState(0, Qt.CheckState.Checked)
+
+    assert dialog.selected_entries() == []
+    choice = dialog._resolutions[entry.key]
+    choice.setCurrentIndex(1)
+    assert dialog.selected_entries()[0].status == "upload_update"
+    choice.setCurrentIndex(2)
+    assert dialog.selected_entries()[0].status == "remote_changed"
+
+
+def test_search_and_status_filter_hide_rows_without_losing_selection():
+    first = row_entry(status="upload")
+    second = ReconcileEntry(
+        key="book:2",
+        status="duplicate",
+        local=LocalBook(book_id=2, title="Other", formats=("epub",)),
+        remote=RemoteItem(id="r2", name="Other.epub", drive_id="drive"),
+    )
+    dialog = ReviewDialog(ReconcilePlan(entries=[first, second]))
+    first_item = dialog._items[first.key]
+    first_item.setCheckState(0, Qt.CheckState.Checked)
+
+    dialog.search.setText("other")
+    assert first_item.isHidden()
+    assert first_item.checkState(0) == Qt.CheckState.Checked
+    dialog.search.setText("")
+    dialog.status_filter.setCurrentIndex(dialog.status_filter.findData("duplicate"))
+    assert first_item.isHidden()
+    assert not dialog._items[second.key].isHidden()
+
+
+def test_retry_failed_selects_only_failed_rows_and_error_report_is_exportable(
+    monkeypatch, tmp_path
+):
+    first = row_entry(status="upload")
+    second = ReconcileEntry(
+        key="book:2",
+        status="upload",
+        local=LocalBook(book_id=2, title="Other", formats=("epub",)),
+    )
+    requests = []
+    dialog = ReviewDialog(ReconcilePlan(entries=[first, second]))
+    dialog.bulk_requested.connect(requests.append)
+    dialog.set_failures([second.key], "One failed", ["boom"])
+
+    dialog.retry_failed_button.click()
+    assert requests == ["apply"]
+    assert dialog._items[first.key].checkState(0) == Qt.CheckState.Unchecked
+    assert dialog._items[second.key].checkState(0) == Qt.CheckState.Checked
+
+    dialog.set_failures([], "One failed", ["full traceback"])
+    path = tmp_path / "report.txt"
+    monkeypatch.setattr(
+        "onedrive_sync.gui.review_dialog.QFileDialog.getSaveFileName",
+        lambda *_args: (str(path), "Text files (*.txt)"),
+    )
+    dialog._save_error_report()
+    assert "full traceback" in path.read_text(encoding="utf-8")
 
 
 def test_a_transfer_snapshot_keeps_the_users_ticks():

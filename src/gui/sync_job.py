@@ -56,6 +56,10 @@ class MainThreadBookLinker(MainThreadCall):
     """Callable that stores a OneDrive link in calibre metadata on the GUI thread."""
 
 
+class MainThreadBookUpdater(MainThreadCall):
+    """Callable that replaces an existing calibre format on the GUI thread."""
+
+
 def _location(engine: SyncEngine) -> str:
     return engine.settings.folder_path or engine.settings.folder_id
 

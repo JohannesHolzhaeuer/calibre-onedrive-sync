@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from onedrive_sync.common.index import BookIndex, IndexEntry
-from onedrive_sync.common.models import BookLink, RemoteItem
+from onedrive_sync.common.models import BookLink, ExportRecord, RemoteItem
 from onedrive_sync.common.reconcile import (
     MATCH_THRESHOLD,
     LocalBook,
@@ -16,7 +16,9 @@ from onedrive_sync.common.reconcile import (
 )
 
 
-def remote(item_id, name, *, drive="drive", size=0, folder=False, deleted=False, web_url=""):
+def remote(
+    item_id, name, *, drive="drive", size=0, folder=False, deleted=False, web_url="", e_tag=""
+):
     return RemoteItem(
         id=item_id,
         name=name,
@@ -25,16 +27,30 @@ def remote(item_id, name, *, drive="drive", size=0, folder=False, deleted=False,
         is_folder=folder,
         deleted=deleted,
         web_url=web_url,
+        e_tag=e_tag,
     )
 
 
-def book(book_id, title, authors="", formats=("epub",), identifiers=None):
+def book(
+    book_id,
+    title,
+    authors="",
+    formats=("epub",),
+    identifiers=None,
+    *,
+    size=0,
+    mtime=0.0,
+    format="epub",
+):
     return LocalBook(
         book_id=book_id,
         title=title,
         authors=authors,
         formats=tuple(formats),
         identifiers=dict(identifiers or {}),
+        size=size,
+        mtime=mtime,
+        format=format,
     )
 
 
@@ -130,6 +146,12 @@ def test_pick_format():
     assert pick_format(["MOBI"], "epub_or_pdf") is None
     assert pick_format(["EPUB"], "pdf") is None
     assert pick_format([], "epub") is None
+
+
+def test_additional_single_export_formats_are_supported():
+    for fmt in ("azw3", "mobi", "fb2", "cbz", "txt"):
+        assert pick_format((fmt.upper(),), fmt) == fmt
+        assert pick_format(("epub", fmt), fmt) == fmt
 
 
 def test_plan_assigns_upload_download_and_local_only():
@@ -424,6 +446,68 @@ def test_unindexed_files_still_use_the_filename_heuristics():
     notes = {entry.local.book_id: entry.note for entry in plan.entries if entry.status == "matched"}
     assert notes[1] == "Matched from the calibre index"
     assert notes[2] == "Matched automatically"
+
+
+def test_change_detection_distinguishes_local_remote_and_conflicting_edits():
+    baseline = ExportRecord(
+        book_id=1,
+        fmt="epub",
+        drive_id="drive",
+        item_id="r",
+        name="Author - The Book.epub",
+        e_tag="before",
+        size=4,
+        local_mtime=10.0,
+    )
+    exports = {(1, "epub"): baseline}
+
+    def plan(*, size=4, mtime=10.0, tag="before"):
+        return build_reconcile_plan(
+            [book(1, "The Book", "Author", size=size, mtime=mtime)],
+            [remote("r", "Author - The Book.epub", e_tag=tag)],
+            exports=exports,
+        ).entries[0]
+
+    assert plan().status == "matched"
+    assert plan(size=5).status == "upload_update"
+    assert plan(tag="remote-new").status == "remote_changed"
+    assert plan(size=5, tag="remote-new").status == "conflict"
+    assert plan(size=5).default_selected
+    assert not plan(tag="remote-new").default_selected
+    assert not plan(size=5, tag="remote-new").default_selected
+    assert (
+        "local update"
+        in build_reconcile_plan(
+            [book(1, "The Book", "Author", size=5, mtime=10.0)],
+            [remote("r", "Author - The Book.epub")],
+            exports=exports,
+        ).summary()
+    )
+
+
+def test_assignment_rounds_reuse_cached_scores(monkeypatch):
+    import onedrive_sync.common.reconcile as reconcile
+
+    calls = []
+    original = reconcile.match_score
+
+    def measured(remote_, local_, metadata=None):
+        calls.append((remote_.id, local_.book_id))
+        return original(remote_, local_, metadata)
+
+    monkeypatch.setattr(reconcile, "match_score", measured)
+    books = [
+        book(1, "Shared", "Author", formats=("epub",)),
+        book(2, "Shared", "Author", formats=("pdf",)),
+    ]
+    remotes = [
+        remote("a", "Author - Shared.epub"),
+        remote("b", "Author - Shared copy.epub"),
+    ]
+    plan = build_reconcile_plan(books, remotes)
+
+    assert sum(entry.status == "matched" for entry in plan.entries) == 2
+    assert len(calls) == len(set(calls))
 
 
 def test_plan_without_index_reports_it():

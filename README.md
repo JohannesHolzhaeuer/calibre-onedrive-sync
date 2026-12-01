@@ -22,16 +22,25 @@ selected folder** — subfolders are never read.
   settings — the picker only appears while setting the plugin up, when no folder
   is stored yet. The plugin then checks whether that folder already carries a
   calibre index.
-- **Index gate**: if the folder has a usable `calibre-onedrive-index.json`, the
-  matching window opens. If it does not, the plugin offers to clear the folder
-  and upload the whole library together with a fresh index.
+- **Safe folder adoption**: if the folder has a usable, matching
+  `calibre-onedrive-index.json`, the matching window opens. If it does not, the
+  default is to review the existing files **without deleting anything** and
+  rebuild the index. Clearing the folder and uploading the library remains a
+  separate, explicitly confirmed recovery action.
 - **Imports** book files that appear in the selected folder into the current
   calibre library — only when you ask for it (single rows or **Download all** in
   the review window). Files are tracked by drive/item id, so a book is imported
   only once.
-- **Exports** calibre books as **EPUB** (preferred) or **PDF** directly into the
-  selected folder. Re-exporting updates the same remote file instead of creating
-  duplicates.
+- **Exports** calibre books as **EPUB** (preferred), **PDF**, **AZW3**, **MOBI**,
+  **FB2**, **CBZ**, or **TXT** directly into the selected folder. Re-exporting an
+  update replaces the same remote file instead of creating duplicates.
+- **Reviews changes and conflicts**: local file changes become upload updates;
+  changed OneDrive files can replace the corresponding calibre format. When both
+  sides changed, nothing is overwritten until you choose the version to keep.
+  Upload updates protect the remote version with its ETag.
+- **Keeps libraries separate**: settings, SQLite state and the recovery index are
+  scoped by calibre library and OneDrive destination. Switching calibre libraries
+  rebinds the add-books watcher without mixing book ids or late writes.
 - **New books go up immediately**: when calibre adds a book (Add books, drag and
   drop, an import from elsewhere), the plugin uploads it a couple of seconds
   later in the background — no click, no window. Books that are already linked to
@@ -45,15 +54,18 @@ selected folder** — subfolders are never read.
   which extra copies can be removed. Download rows show the name the file will
   get in OneDrive after import, and a duplicate row names the copy that is kept,
   so you always see which of the two files would be deleted. Nothing is
-  transferred until you confirm.
+  transferred until you confirm. Search, action filters and column sorting keep
+  large lists usable. Failed rows can be retried on their own and complete
+  diagnostics can be saved as a UTF-8 error report.
 - **Writes a calibre index** (`calibre-onedrive-index.json`) into the selected
   folder. The index maps each stored file to its calibre book id, so a later
   scan matches by item id instead of guessing from the filename. It is rewritten
-  **while** a transfer runs — after every uploaded book, after every import — so
-  stopping the pass halfway is a pause, not a folder that no longer describes
-  itself.
-- **Bulk actions** in the review window: **Upload all** uploads every book and
-  writes the index, **Download all** imports everything without matching (clean
+  **while** a transfer runs. Small passes write book by book; large passes batch
+  intermediate rewrites. Completion and cancellation always force a final write,
+  so stopping a pass leaves a folder that describes itself.
+- **Bulk actions** in the review window: **Rebuild index** links matched files
+  without deleting or transferring books, **Upload all** uploads new and changed
+  books and writes the index, **Download all** imports everything without matching (clean
   duplicates up afterwards with calibre's *Find Duplicates* plugin), and
   **Clear backup** deletes every file in the selected folder after a
   confirmation so you can start over.
@@ -155,8 +167,10 @@ Open *Preferences → Plugins → Customize plugin → OneDrive Sync*:
 3. Click **Choose folder…** and select an existing folder from the tree. The
    picker uses `/me/drive`; it does not list shared drives. This folder is what
    every toolbar click uses; change it here to point the plugin somewhere else.
-4. Choose the export format: **EPUB, falling back to PDF**, **EPUB only**, or
-   **PDF only**. Books are always uploaded directly into the selected folder.
+4. Choose the export format: **EPUB, falling back to PDF**, **EPUB only**, or a
+   single **PDF/AZW3/MOBI/FB2/CBZ/TXT** format. Books are always uploaded directly
+   into the selected folder. Optionally disable *Read embedded metadata of
+   unmatched OneDrive books* to avoid downloading large EPUB/PDF files for matching.
 5. Set **Parallel uploads** — how many files to put on the wire at the same
    time, 1 to 8, three by default. Microsoft measures the transfer rate per
    account, so a few concurrent uploads use the line far better than one; the
@@ -185,10 +199,11 @@ short-lived access token is never written to disk.
   - **Index found** → the window fills in while the scan runs: local books
     first, then the OneDrive files page by page, then metadata-based
     refinements.
-  - **No index** → you are asked whether to clear the folder (everything goes to
-    the OneDrive recycle bin) and upload your whole library with a fresh index.
-    Only a confirmed *Yes* starts that chain, and it runs in the open window; any
-    error or cancellation stops it.
+  - **No index** → the safe default is to review the folder without deleting
+    anything. After reviewing the matches, **Rebuild index** links them and
+    recreates the JSON index. Choosing the destructive recovery path asks again
+    before clearing the folder (everything goes to the OneDrive recycle bin) and
+    uploading the library with a fresh index.
   - **Folder is gone** (deleted or renamed since you chose it) → you are told so
     and asked to pick a new folder.
   Closing the window stops whatever is running: the scan, an upload, an import or
@@ -249,11 +264,13 @@ short-lived access token is never written to disk.
   like one collection; if that name is already taken by another file, the
   original name is kept. The source item is immediately stored as the book's
   OneDrive link, so a later upload does not add it back as a duplicate.
-- **Export**: uploads one EPUB/PDF per book into the selected folder. The remote
-  item id is remembered so edits replace the same file. If a file for the same
-  book already exists under another name or format, it is linked and adopted
-  instead of duplicated. The index is rewritten as books arrive, not only when
-  the pass ends, which is what makes an interrupted pass resumable.
+- **Export and updates**: uploads one selected-format file per book into the
+  selected folder. The remote item id, ETag and local file fingerprint are
+  remembered, so local edits are offered again and replace the same remote file
+  with an `If-Match` precondition. If that remote version changed in the meantime,
+  the update fails instead of overwriting it silently. Existing files are linked
+  and adopted instead of duplicated. The index is checkpointed during the pass;
+  large passes batch intermediate writes and always make a final recovery write.
 - **Links**: each linked book gets an `onedrive` identifier containing the
   OneDrive web URL (or the item id when Graph supplies no URL). The SQLite state
   stores the same information so a reinstall can rebuild it on the next scan.
@@ -266,8 +283,15 @@ short-lived access token is never written to disk.
   removed, and it goes to the OneDrive recycle bin.
 - **No self-sync**: the plugin works through Graph and never copies a calibre
   library into itself.
-- **Conflicts** are handled with OneDrive's rename conflict behaviour; the
-  plugin does not merge different versions.
+- **Conflicts** are reviewed explicitly. New files still use OneDrive's rename
+  conflict behaviour; the plugin does not merge versions. If calibre and
+  OneDrive both changed a linked book, use the row's *Choice* selector and tick
+  the row only after choosing **Keep calibre and upload** or **Keep OneDrive and
+  replace calibre**. Unticked conflicts do nothing.
+- **Retries and resilience**: transient Graph throttling is retried with bounded
+  backoff and `Retry-After` support. Large uploads recover failed chunks and
+  streamed downloads use verified temporary `.part` files before the final
+  rename. See **Retry failed** and **Save error report…** after a partial pass.
 
 ## Project structure
 
@@ -299,7 +323,11 @@ python build.py
 `tests/calibre_shims.py` and `tests/qt_shims.py` provide headless stand-ins so
 the GUI modules can be imported without calibre or PyQt installed. Network code
 is tested through the injectable `transport` / `downloader` seams in
-`common/http.py`; the suite never contacts Microsoft.
+`common/http.py`; the default suite never contacts Microsoft. Large-library
+regressions live in `tests/test_scale.py`; set `ONEDRIVE_SYNC_BENCHMARKS=1` to
+include the slow 1k/10k/50k timing measurements. `tests/test_live_smoke.py` is
+an explicitly opt-in real-Graph harness requiring a disposable account and an
+empty dedicated folder; see `CONTRIBUTING.md` for its safety requirements.
 
 ## CI, branch rules & releases
 
