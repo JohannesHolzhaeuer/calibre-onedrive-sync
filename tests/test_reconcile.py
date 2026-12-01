@@ -208,6 +208,25 @@ def test_plan_marks_second_copy_as_duplicate():
     assert duplicates[0].note == "Duplicate of Jane Doe - The Book.epub (kept)"
 
 
+def test_plan_resolves_a_duplicate_by_the_id_in_the_generated_name():
+    # Both files carry book 1 in their generated name, so the direct-ID path
+    # assigns one and still reports the other as the removable copy.
+    locals_ = [book(1, "The Book", "Jane Doe")]
+    remotes = [
+        remote("epub", "Jane Doe - The Book (1).epub"),
+        remote("pdf", "Jane Doe - The Book (1).pdf"),
+    ]
+    plan = build_reconcile_plan(locals_, remotes)
+    matched = [entry for entry in plan.entries if entry.status == "matched"]
+    duplicates = [entry for entry in plan.entries if entry.status == "duplicate"]
+    assert len(matched) == 1
+    assert matched[0].remote.id == "epub"  # EPUB is preferred
+    assert len(duplicates) == 1
+    assert duplicates[0].remote.id == "pdf"
+    assert duplicates[0].local.book_id == 1
+    assert duplicates[0].note == "Duplicate of Jane Doe - The Book (1).epub (kept)"
+
+
 def test_plan_keeps_same_titled_books_with_different_authors_apart():
     locals_ = [book(948, "Die Lama Gang", "Drei gegen Spukerei 20261018")]
     remotes = [

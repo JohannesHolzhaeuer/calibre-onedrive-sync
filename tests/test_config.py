@@ -188,6 +188,38 @@ def test_library_profiles_keep_destinations_and_transfer_options_separate(prefs_
         config.activate_library("")
 
 
+def test_active_library_id_follows_activate_library():
+    try:
+        config.activate_library("library-a")
+        assert config.active_library_id() == "library-a"
+        # An empty id is the legacy, unscoped mode used outside calibre.
+        config.activate_library(None)
+        assert config.active_library_id() == ""
+    finally:
+        config.activate_library("")
+
+
+def test_library_profiles_tolerate_missing_corrupt_or_unusable_values(monkeypatch, prefs_backend):
+    # Without calibre (no JSONConfig) there is nothing to read or save.
+    monkeypatch.setattr(config, "prefs", None)
+    assert config._library_profiles() == ({}, False)
+
+    monkeypatch.setattr(config, "prefs", prefs_backend)
+    # A real map is returned as-is and reported as non-empty.
+    prefs_backend.set(config._LIBRARY_PROFILES_KEY, {"library-a": {"folder_id": "folder-a"}})
+    assert config._library_profiles() == ({"library-a": {"folder_id": "folder-a"}}, True)
+
+    # Anything that is not a mapping is ignored instead of raising later.
+    prefs_backend.set(config._LIBRARY_PROFILES_KEY, ["not", "a", "mapping"])
+    assert config._library_profiles() == ({}, False)
+
+    def corrupt_get(_key, _default=None):
+        raise ValueError("corrupt settings")
+
+    prefs_backend.get = corrupt_get
+    assert config._library_profiles() == ({}, False)
+
+
 def test_legacy_settings_are_used_until_the_first_profile_is_saved(prefs_backend):
     prefs_backend.set("drive_id", "legacy-drive")
     prefs_backend.set("folder_id", "legacy-folder")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import types
 from dataclasses import replace
 
 from qt.core import QMessageBox, Qt
@@ -258,6 +259,9 @@ def test_cancelled_and_failed_states():
 def test_status_labels_and_stable_keys():
     assert _status_label("checking") == "Checking…"
     assert _status_label("matched") == "Already linked"
+    assert _status_label("upload_update") == "Upload calibre changes"
+    assert _status_label("remote_changed") == "Replace with OneDrive version"
+    assert _status_label("conflict") == "Conflict – choose a version"
     assert _status_label("unknown") == "unknown"
     book = LocalBook(book_id=7, title="T")
     assert _stable_key(plan().entries[0]).startswith(("book:", "remote:"))
@@ -530,6 +534,16 @@ def test_a_transfer_snapshot_without_a_line_counts_the_finished_rows():
     assert dialog.status.text().startswith("Transferring…")
 
 
+def test_add_entry_without_a_position_appends_the_row():
+    entry = row_entry(status="upload")
+    dialog = ReviewDialog()
+
+    dialog._add_entry(entry)
+
+    assert dialog.tree.topLevelItemCount() == 1
+    assert dialog.tree.topLevelItem(0) is dialog._items[entry.key]
+
+
 def test_conflicts_need_an_explicit_direction():
     entry = row_entry(status="conflict")
     dialog = ReviewDialog(ReconcilePlan(entries=[entry]))
@@ -610,3 +624,156 @@ def test_a_transfer_snapshot_keeps_the_users_ticks():
     assert remaining
     states = [dialog._items[entry.key].checkState(0) for entry in remaining]
     assert all(state == Qt.CheckState.Unchecked for state in states)
+
+
+# -- filter and incremental update edge cases ---------------------------------
+
+
+def test_apply_filter_tolerates_a_missing_tree_and_missing_rows():
+    entries = plan().entries
+    # The search box can report a change while the tree is still being built.
+    stub = types.SimpleNamespace(plan=ReconcilePlan(entries=list(entries)), _items={})
+    review_dialog.ReviewDialog._apply_filter(stub)
+
+    # A plan entry whose row has not been created yet is skipped, not raised on.
+    dialog = ReviewDialog(plan())
+    dialog.search.setText("matched")
+    del dialog._items[entries[0].key]
+    dialog._apply_filter()
+    assert dialog.tree.topLevelItemCount() == len(entries)
+
+
+def test_set_plan_moves_an_existing_row_instead_of_rebuilding_it():
+    conflict = ReconcileEntry(
+        key="book:1",
+        status="conflict",
+        local=LocalBook(book_id=1, title="The Book", authors="Author", formats=("epub",)),
+        remote=RemoteItem(id="r", name="The Book.epub", drive_id="drive"),
+    )
+    other = row_entry(book_id=2, status="upload")
+    dialog = ReviewDialog(ReconcilePlan(entries=[conflict, other]))
+    item = dialog._items[conflict.key]
+    item.setCheckState(0, Qt.CheckState.Checked)
+    choice = dialog._resolutions[conflict.key]
+    choice.setCurrentIndex(2)
+
+    # The same keys in a new order: the widgets move instead of being recreated.
+    dialog.set_plan(
+        ReconcilePlan(entries=[other, replace(conflict, transfer="2 MB/s")]),
+        "transfer",
+    )
+
+    assert dialog.tree.topLevelItem(0) is dialog._items[other.key]
+    assert dialog.tree.topLevelItem(1) is item
+    assert dialog._items[conflict.key] is item
+    assert dialog.tree.itemWidget(item, 6) is choice
+    assert choice.currentIndex() == 2
+    assert item.checkState(0) == Qt.CheckState.Checked
+    assert item.text(5) == "2 MB/s"
+
+
+def test_retry_failed_is_a_no_op_while_busy_or_without_failures():
+    dialog = ReviewDialog(plan())
+    requests = collect_requests(dialog)
+    upload = next(entry for entry in dialog.plan.entries if entry.status == "upload")
+    dialog._items[upload.key].setCheckState(0, Qt.CheckState.Unchecked)
+    dialog.set_failures([upload.key], "One failed", ["boom"])
+
+    dialog.start_scanning()
+    dialog._retry_failed()
+    assert requests == []
+    assert dialog._items[upload.key].checkState(0) == Qt.CheckState.Unchecked
+
+    dialog.finish_scan(plan())
+    dialog.set_failures([], "", [])
+    dialog._retry_failed()
+    assert requests == []
+
+
+def test_retry_failed_skips_rows_that_cannot_be_selected():
+    matched = row_entry(book_id=1, status="matched")
+    upload = row_entry(book_id=2, status="upload")
+    dialog = ReviewDialog(ReconcilePlan(entries=[matched, upload]))
+    requests = collect_requests(dialog)
+    dialog._items[upload.key].setCheckState(0, Qt.CheckState.Unchecked)
+
+    # The only failed row has no checkbox, so nothing can be retried.
+    dialog.set_failures([matched.key], "One failed", ["boom"])
+    assert dialog.retry_failed_button.isEnabled()
+    dialog.retry_failed_button.click()
+
+    assert requests == []
+    assert dialog._failed_keys == {matched.key}
+    assert dialog._items[upload.key].checkState(0) == Qt.CheckState.Unchecked
+
+
+def test_save_error_report_accepts_a_bare_path_result(monkeypatch, tmp_path):
+    dialog = ReviewDialog(plan())
+    dialog.set_failures([], "One failed", ["detail"])
+    path = tmp_path / "report.txt"
+    # Some Qt bindings return only the file name instead of a (name, filter) tuple.
+    monkeypatch.setattr(
+        review_dialog.QFileDialog,
+        "getSaveFileName",
+        lambda *_args, **_kwargs: str(path),
+    )
+
+    dialog._save_error_report()
+
+    assert "detail" in path.read_text(encoding="utf-8")
+    assert dialog.status.text() == f"Error report saved to {path}"
+
+
+def test_save_error_report_warns_when_the_file_cannot_be_written(monkeypatch, tmp_path):
+    dialog = ReviewDialog(plan())
+    dialog.set_failures([], "One failed", ["detail"])
+    warnings = []
+    monkeypatch.setattr(
+        review_dialog.QFileDialog,
+        "getSaveFileName",
+        lambda *_args, **_kwargs: (str(tmp_path / "missing" / "report.txt"), ""),
+    )
+
+    def fail(*_args, **_kwargs):
+        raise OSError("denied")
+
+    monkeypatch.setattr(review_dialog, "write_error_report", fail)
+    monkeypatch.setattr(
+        review_dialog.QMessageBox,
+        "warning",
+        lambda *args, **_kwargs: warnings.append(args),
+    )
+
+    dialog._save_error_report()
+
+    assert len(warnings) == 1
+    assert "denied" in warnings[0][2]
+    assert "Error report saved" not in dialog.status.text()
+
+
+def test_save_error_report_is_cancelled_with_or_without_diagnostics(monkeypatch, tmp_path):
+    dialog = ReviewDialog(plan())
+    before = dialog.status.text()
+    dialog.set_failures([], "One failed", ["detail"])
+    monkeypatch.setattr(
+        review_dialog.QFileDialog,
+        "getSaveFileName",
+        lambda *_args, **_kwargs: ("", ""),
+    )
+    written = []
+    monkeypatch.setattr(review_dialog, "write_error_report", lambda *args: written.append(args))
+
+    dialog._save_error_report()
+    assert written == []
+    assert dialog.status.text() == before
+
+    # Without diagnostics the window does not even ask for a file name.
+    asked = []
+    dialog.set_failures([], "", [])
+    monkeypatch.setattr(
+        review_dialog.QFileDialog,
+        "getSaveFileName",
+        lambda *_args, **_kwargs: asked.append(1) or ("", ""),
+    )
+    dialog._save_error_report()
+    assert asked == []

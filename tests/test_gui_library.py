@@ -6,6 +6,8 @@ import os
 import sys
 import types
 
+import pytest
+
 from onedrive_sync.gui.library import (
     CalibreLibrary,
     add_book_to_library,
@@ -130,6 +132,57 @@ def test_library_identity_prefers_uuid_and_falls_back_to_path():
     gui.current_db.library_path = ""
     assert library_identity(gui) == ""
     assert library_display_name(gui) == "Calibre library"
+
+
+def test_library_identity_ignores_optional_attributes_that_raise():
+    class Exploding:
+        """Stand-in for a calibre API whose optional properties blow up."""
+
+        @property
+        def library_id(self):
+            raise RuntimeError("uuid unavailable")
+
+        @property
+        def library_uuid(self):
+            raise RuntimeError("uuid unavailable")
+
+        @property
+        def uuid(self):
+            raise RuntimeError("uuid unavailable")
+
+        @property
+        def library_path(self):
+            raise RuntimeError("path unavailable")
+
+        @property
+        def path(self):
+            raise RuntimeError("path unavailable")
+
+    gui = types.SimpleNamespace(
+        current_db=types.SimpleNamespace(new_api=Exploding(), library_path="C:/Books")
+    )
+    expected = f"path:{os.path.normcase(os.path.realpath('C:/Books'))}"
+    # Every uuid probe raised, the path on the db is still usable.
+    assert library_identity(gui) == expected
+    # The api raised on its path too; the db fallback answered.
+    assert library_display_name(gui) == "C:/Books"
+
+    # Nothing usable on either object: neutral defaults instead of an error.
+    broken = types.SimpleNamespace(current_db=Exploding())
+    assert library_identity(broken) == ""
+    assert library_display_name(broken) == "Calibre library"
+
+
+def test_update_format_reraises_without_any_calibre_write_path(tmp_path):
+    gui = FakeGui()
+    gui.current_db.new_api.reject_replace = True
+    # Neither the modern api nor the legacy db accepts add_format(replace=True).
+    gui.current_db.add_format = None
+    path = tmp_path / "book.epub"
+    path.write_bytes(b"data")
+
+    with pytest.raises(TypeError, match="legacy signature"):
+        update_book_format(gui, 1, str(path), "epub")
 
 
 def test_update_format_uses_the_captured_database_api(tmp_path):

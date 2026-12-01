@@ -741,6 +741,28 @@ def test_sync_now_waits_for_a_running_job(monkeypatch):
     assert action._job is not None
 
 
+def test_review_now_ignores_a_running_job(monkeypatch):
+    action = review_action(monkeypatch)
+    state = action._state
+    action._job = types.SimpleNamespace(
+        killed=False,
+        failed=False,
+        exception=None,
+        result=None,
+        duration=None,
+        abort=threading.Event(),
+        worker_active=False,
+    )
+    activated = []
+    monkeypatch.setattr(action, "_activate_current_library", lambda: activated.append(1))
+
+    action.review_now()
+
+    assert activated == []  # no second flow behind the running job
+    assert action._state is state  # the running job still owns the state
+    assert state.closed == 0
+
+
 def test_late_callback_of_a_superseded_job_is_ignored(monkeypatch):
     action = make_action(monkeypatch)
     action._job = "new-job"
@@ -1060,6 +1082,35 @@ def test_apply_selected_runs_the_ticked_rows_in_the_open_window(monkeypatch):
     assert action.gui.status_bar.messages[-1] == "Applying the selected OneDrive changes…"
 
 
+def test_apply_selected_without_a_window_or_plan_closes_the_state(monkeypatch):
+    action = review_action(monkeypatch)
+    state = action._state
+
+    action._review_dialog = None
+    action._scan_plan = None
+    action._apply_selected()
+
+    assert state.closed == 1
+    assert action._state is None
+    assert action._job is None
+
+
+def test_apply_selected_without_a_plan_closes_the_state(monkeypatch):
+    action = review_action(monkeypatch)
+    state = action._state
+    action._review_dialog = ReviewDialog()
+    action._scan_plan = None
+    infos = []
+    monkeypatch.setattr(action_mod.QMessageBox, "information", lambda *args: infos.append(args))
+
+    action._apply_selected()
+
+    assert infos == []  # nothing was ticked, there is no plan to report
+    assert state.closed == 1
+    assert action._state is None
+    assert action._job is None
+
+
 def test_apply_selected_without_a_tick_shows_the_summary_and_runs_nothing(monkeypatch):
     action = review_action(monkeypatch)
     plan = sample_plan()
@@ -1256,6 +1307,30 @@ def test_review_now_asks_for_a_folder_when_none_is_configured(monkeypatch):
     assert action._review_dialog is not None  # non-modal: still open after the click
 
 
+def test_review_now_stops_when_the_new_destination_cannot_be_rebound(monkeypatch):
+    action = review_action(monkeypatch)
+    settings = Settings(client_id="c", drive_id="d", folder_id="f")
+    monkeypatch.setattr(action, "_settings_for", lambda: settings)
+
+    def choose_another(current):
+        current.drive_id, current.folder_id = "d2", "f2"
+        return True
+
+    monkeypatch.setattr(action, "_ensure_folder", choose_another)
+    rebound = []
+    monkeypatch.setattr(
+        action, "_rebind_destination", lambda current: rebound.append(current) or False
+    )
+    opened = []
+    monkeypatch.setattr(action, "_open_window", lambda: opened.append(1))
+
+    action.review_now()
+
+    assert rebound == [settings]  # the picker changed the destination
+    assert opened == []
+    assert action._state is not None
+
+
 def test_a_missing_folder_asks_for_a_new_one(monkeypatch):
     action = review_action(monkeypatch)
     rescued = []
@@ -1287,6 +1362,20 @@ def test_a_scan_without_a_window_releases_the_state(monkeypatch):
 
     assert action._state is None
     assert action._job is None
+
+
+def test_closing_a_window_while_the_flow_is_idle_still_rejects_it(monkeypatch):
+    action = review_action(monkeypatch)
+    state = action._state
+    dialog = ReviewDialog()
+    action._review_dialog = dialog
+    rejected = []
+    monkeypatch.setattr(dialog, "reject", lambda: rejected.append(1))
+
+    action._close_window()
+
+    assert rejected == [1]
+    assert action._state is state  # the window's finished signal releases the flow
 
 
 def test_a_index_check_callback_without_a_job_is_a_dead_end(monkeypatch):
@@ -1340,6 +1429,23 @@ def test_reselecting_a_folder_reopens_the_window_with_the_new_folder(monkeypatch
     assert (settings.drive_id, settings.folder_id) == ("d2", "f2")
     assert saved == [settings]
     assert opened == [1]
+
+
+def test_reselecting_a_folder_stops_when_the_rebind_fails(monkeypatch):
+    action = review_action(monkeypatch)
+    settings = Settings(client_id="c", drive_id="d", folder_id="gone")
+    monkeypatch.setattr(action, "_settings_for", lambda: settings)
+    monkeypatch.setattr(
+        action, "_pick_folder", lambda _settings: FolderRef("d2", "f2", "Books", "/Books")
+    )
+    monkeypatch.setattr(action, "_rebind_destination", lambda _settings: False)
+    opened = []
+    monkeypatch.setattr(action, "_open_window", lambda: opened.append(1))
+
+    action._reselect_folder()
+
+    assert opened == []  # the old destination's state is still in place
+    assert action._state is not None
 
 
 def test_review_now_remembers_the_chosen_folder(monkeypatch):
@@ -1590,6 +1696,114 @@ def test_prepare_engine_wires_the_sync_engine(monkeypatch, tmp_path):
     action._close_state()
 
 
+def test_rebind_destination_replaces_the_state_for_the_new_folder(monkeypatch, tmp_path):
+    action = make_action(monkeypatch)
+
+    class RecordingStateStore:
+        def __init__(self, path):
+            self.path = path
+            self.closed = 0
+
+        def close(self):
+            self.closed += 1
+
+    monkeypatch.setattr(action_mod, "StateStore", RecordingStateStore)
+    monkeypatch.setattr(
+        action_mod,
+        "default_state_path",
+        lambda **kwargs: str(tmp_path / f"{kwargs['folder_id']}.sqlite"),
+    )
+    old = RecordingStateStore("old.sqlite")
+    action._library_id = "library-a"
+    action._state = old
+    action._engine = types.SimpleNamespace(state=old)
+    settings = Settings(client_id="c", drive_id="d2", folder_id="f2")
+
+    assert action._rebind_destination(settings) is True
+
+    new = action._state
+    assert isinstance(new, RecordingStateStore)
+    assert new is not old
+    assert new.path == str(tmp_path / "f2.sqlite")
+    assert action._engine.state is new
+    assert old.closed == 1
+
+
+def test_rebind_destination_keeps_the_old_state_when_the_new_one_cannot_open(monkeypatch):
+    action = make_action(monkeypatch)
+    warnings = []
+    monkeypatch.setattr(action_mod.QMessageBox, "warning", lambda *args: warnings.append(args))
+
+    class ExplodingStateStore:
+        def __init__(self, path):
+            if path != "old.sqlite":
+                raise RuntimeError("disk full")
+            self.path = path
+
+    monkeypatch.setattr(action_mod, "StateStore", ExplodingStateStore)
+    monkeypatch.setattr(action_mod, "default_state_path", lambda **_kwargs: "new.sqlite")
+    old = ExplodingStateStore("old.sqlite")
+    action._library_id = "library-a"
+    action._state = old
+    action._engine = types.SimpleNamespace(state=old)
+    settings = Settings(client_id="c", drive_id="d2", folder_id="f2")
+
+    assert action._rebind_destination(settings) is False
+
+    assert warnings and "disk full" in warnings[-1][2]
+    assert action._state is old
+    assert action._engine.state is old
+
+
+def test_rebind_destination_survives_a_dead_previous_state(monkeypatch):
+    action = make_action(monkeypatch)
+
+    class DeadOldStateStore:
+        def __init__(self, path):
+            self.path = path
+            self.closed = 0
+
+        def close(self):
+            self.closed += 1
+            raise RuntimeError("already closed")
+
+    monkeypatch.setattr(action_mod, "StateStore", DeadOldStateStore)
+    monkeypatch.setattr(action_mod, "default_state_path", lambda **_kwargs: "new.sqlite")
+    old = DeadOldStateStore("old.sqlite")
+    action._library_id = "library-a"
+    action._state = old
+    action._engine = types.SimpleNamespace(state=old)
+    settings = Settings(client_id="c", drive_id="d2", folder_id="f2")
+
+    assert action._rebind_destination(settings) is True
+
+    assert action._state is not old
+    assert action._engine.state is action._state
+    assert old.closed == 1  # the dead connection was still asked to close
+
+
+def test_rebind_destination_is_a_noop_without_a_library_or_scoped_state(monkeypatch):
+    action = make_action(monkeypatch)
+    opened = []
+
+    class RecordingStateStore:
+        def __init__(self, path):
+            opened.append(path)
+
+    monkeypatch.setattr(action_mod, "StateStore", RecordingStateStore)
+    state = FakeState()  # deliberately not a StateStore
+    action._state = state
+    settings = Settings(client_id="c", drive_id="d2", folder_id="f2")
+
+    action._library_id = ""
+    assert action._rebind_destination(settings) is True
+    action._library_id = "library-a"
+    assert action._rebind_destination(settings) is True
+
+    assert opened == []
+    assert action._state is state
+
+
 def test_prepare_engine_closes_a_half_built_state(monkeypatch):
     action = make_action(monkeypatch)
     closed = []
@@ -1645,6 +1859,13 @@ def test_abort_job_ignores_a_worker_that_already_finished(monkeypatch):
     action._abort_job(types.SimpleNamespace(abort=Abort()))
 
 
+def test_rebuild_index_has_its_own_task_labels(monkeypatch):
+    action = make_action(monkeypatch)
+
+    assert action._task_description("rebuild_index") == "Rebuilding the OneDrive index"
+    assert action._task_status("rebuild_index") == "Rebuilding the OneDrive index…"
+
+
 def test_unknown_task_names_use_the_generic_labels(monkeypatch):
     action = make_action(monkeypatch)
 
@@ -1684,6 +1905,19 @@ def test_stale_link_sweep_skips_a_book_the_library_cannot_write(monkeypatch):
 
     assert action._engine.stale_links == []
     assert statuses == []  # nothing was cleared, so nothing is reported
+
+
+def test_stale_link_sweep_without_a_library_only_forgets_the_links(monkeypatch):
+    action = review_action(monkeypatch)
+    action._library = None
+    action._engine.stale_links = [
+        BookLink(book_id=7, drive_id="drive", item_id="gone", name="Old.epub")
+    ]
+
+    action._forget_stale_links()
+
+    # The state already dropped the rows; there is no adapter to clear the ids.
+    assert action._engine.stale_links == []
 
 
 def test_persist_plan_links_ignores_a_library_that_cannot_write(monkeypatch):
@@ -1995,6 +2229,51 @@ def test_a_manual_pass_stops_a_running_automatic_upload(monkeypatch):
     assert job.abort.is_set()
 
 
+def test_draining_without_a_pending_continuation_does_nothing(monkeypatch):
+    action = auto_action(monkeypatch)
+    job = auto_job(duration=None)
+    action._auto_job = job
+    action._after_auto = None
+
+    action._drain_after_auto()
+
+    assert action._after_auto is None
+    assert action._auto_job is job  # the running job is left alone
+    assert action._auto_wait_timer.isActive() is False
+
+
+def test_draining_while_the_automatic_upload_runs_waits_again(monkeypatch):
+    action = auto_action(monkeypatch)
+    job = auto_job(duration=None)
+    action._auto_job = job
+    calls = []
+    action._after_auto = lambda: calls.append(1)
+
+    try:
+        action._drain_after_auto()
+
+        assert action._after_auto is not None  # the continuation stays pending
+        assert action._auto_job is job
+        assert action._auto_wait_timer.isActive() is True
+        assert calls == []
+    finally:
+        action._auto_wait_timer.stop()
+
+
+def test_draining_after_the_automatic_upload_runs_the_continuation(monkeypatch):
+    action = auto_action(monkeypatch)
+    action._auto_job = None
+    calls = []
+    action._after_auto = lambda: calls.append(1)
+    action._auto_wait_timer.start()
+
+    action._drain_after_auto()
+
+    assert calls == [1]
+    assert action._after_auto is None
+    assert action._auto_wait_timer.isActive() is False
+
+
 def test_a_toolbar_click_installs_the_hook_and_stops_the_auto_upload(monkeypatch):
     action = auto_action(monkeypatch)
     job = auto_job(duration=None)
@@ -2237,6 +2516,21 @@ def test_library_changed_rebinds_the_watcher_and_settings_profile(monkeypatch):
     assert action._auto_watcher is not old_watcher
     assert action._auto_watcher._api is action.gui.current_db.new_api
     assert action._after_auto is None
+
+
+def test_library_changed_rejects_an_open_review_window(monkeypatch):
+    action = review_action(monkeypatch)
+    state = action._state
+    dialog = ReviewDialog()
+    action._review_dialog = dialog
+    rejected = []
+    monkeypatch.setattr(dialog, "reject", lambda: rejected.append(1))
+
+    action.library_changed(None)
+
+    assert rejected == [1]
+    assert state.closed == 1
+    assert action._state is None
 
 
 def test_shutting_down_stops_watching(monkeypatch):
