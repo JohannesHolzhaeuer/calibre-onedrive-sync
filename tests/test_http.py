@@ -105,15 +105,178 @@ def test_request_json_rejects_invalid_json():
         request_json("GET", "https://example.test", transport=transport)
 
 
-def test_download_file_uses_injected_downloader():
+def test_download_file_uses_injected_downloader(tmp_path):
     calls = []
 
     def downloader(url, path, **kwargs):
         calls.append((url, path, kwargs))
+        with open(path, "wb") as handle:
+            handle.write(b"book")
 
-    download_file("https://example.test/file", "dest", downloader=downloader)
+    dest = tmp_path / "book.epub"
+    download_file("https://example.test/file", str(dest), downloader=downloader)
     assert calls[0][0] == "https://example.test/file"
-    assert calls[0][1] == "dest"
+    assert calls[0][1].endswith(".part")
+    assert dest.read_bytes() == b"book"
+
+
+def test_download_file_reports_progress_for_a_streaming_downloader(tmp_path):
+    seen = []
+
+    def downloader(_url, path, *, on_progress=None, **_kwargs):
+        with open(path, "wb") as handle:
+            handle.write(b"0123456789")
+        on_progress(4)
+        on_progress(10)
+
+    dest = tmp_path / "book.epub"
+    download_file(
+        "https://example.test/file",
+        str(dest),
+        downloader=downloader,
+        on_progress=seen.append,
+        expected_size=10,
+    )
+
+    assert seen == [4, 10]
+    assert dest.read_bytes() == b"0123456789"
+
+
+def test_download_file_supports_a_legacy_downloader_without_progress(tmp_path):
+    seen = []
+
+    def downloader(_url, path, *, headers=None, timeout=0):
+        assert headers is None
+        assert timeout == 120
+        with open(path, "wb") as handle:
+            handle.write(b"book")
+
+    dest = tmp_path / "book.epub"
+    download_file(
+        "https://example.test/file",
+        str(dest),
+        downloader=downloader,
+        on_progress=seen.append,
+    )
+
+    assert seen == [4]
+    assert dest.read_bytes() == b"book"
+
+
+def test_download_file_cleans_up_a_partial_file_on_failure(tmp_path):
+    dest = tmp_path / "book.epub"
+
+    def downloader(_url, path, **_kwargs):
+        with open(path, "wb") as handle:
+            handle.write(b"half")
+        raise HttpError(503, b"unavailable")
+
+    with pytest.raises(HttpError) as exc:
+        download_file("https://example.test/file", str(dest), downloader=downloader)
+
+    assert exc.value.status == 503
+    assert not dest.exists()
+    assert not (tmp_path / "book.epub.part").exists()
+
+
+def test_download_file_rejects_a_size_mismatch_and_cleans_up(tmp_path):
+    dest = tmp_path / "book.epub"
+
+    def downloader(_url, path, **_kwargs):
+        with open(path, "wb") as handle:
+            handle.write(b"abc")
+
+    with pytest.raises(HttpError) as exc:
+        download_file(
+            "https://example.test/file",
+            str(dest),
+            downloader=downloader,
+            expected_size=5,
+        )
+
+    assert exc.value.status == 0
+    assert "expected 5 bytes" in str(exc.value)
+    assert not dest.exists()
+    assert not (tmp_path / "book.epub.part").exists()
+
+
+def test_urllib_download_reports_cumulative_progress(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        http,
+        "_open",
+        lambda _request, timeout: _Response(b"0123456789"),
+    )
+    seen = []
+    dest = tmp_path / "book.epub"
+    http.urllib_download(
+        "https://example.test/book",
+        str(dest),
+        on_progress=seen.append,
+        expected_size=10,
+        chunk_size=3,
+    )
+
+    assert seen == [3, 6, 9, 10]
+    assert dest.read_bytes() == b"0123456789"
+
+
+def test_download_file_streams_atomically_with_the_default_downloader(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        http,
+        "_open",
+        lambda _request, timeout: _Response(b"book-bytes"),
+    )
+    seen = []
+    dest = tmp_path / "book.epub"
+    download_file(
+        "https://example.test/book",
+        str(dest),
+        expected_size=10,
+        on_progress=seen.append,
+    )
+
+    assert seen == [10]
+    assert dest.read_bytes() == b"book-bytes"
+    assert not (tmp_path / "book.epub.part").exists()
+
+
+def test_download_file_reports_a_missing_file_as_a_transport_error(tmp_path):
+    dest = tmp_path / "book.epub"
+
+    def downloader(_url, _path, **_kwargs):
+        return None
+
+    with pytest.raises(HttpError) as exc:
+        download_file(
+            "https://example.test/file",
+            str(dest),
+            downloader=downloader,
+            expected_size=5,
+        )
+
+    assert exc.value.status == 0
+    assert "produced no file" in str(exc.value)
+    assert not dest.exists()
+
+
+def test_download_file_maps_a_failed_replace(monkeypatch, tmp_path):
+    dest = tmp_path / "book.epub"
+
+    def downloader(_url, path, **_kwargs):
+        with open(path, "wb") as handle:
+            handle.write(b"book")
+
+    def fail_replace(*_args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(http.os, "replace", fail_replace)
+    with pytest.raises(HttpError) as exc:
+        download_file("https://example.test/file", str(dest), downloader=downloader)
+
+    assert exc.value.status == 0
+    assert "could not be finalised" in str(exc.value)
+    assert not dest.exists()
+    assert not (tmp_path / "book.epub.part").exists()
 
 
 def test_urllib_request_reads_response(monkeypatch):

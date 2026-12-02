@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from qt.core import QDialog
 
+from onedrive_sync.common import config as config_mod
 from onedrive_sync.common.config import (
     MAX_UPLOAD_WORKERS,
     MIN_UPLOAD_WORKERS,
@@ -269,6 +270,42 @@ def test_open_config_cancelled(monkeypatch):
     monkeypatch.setattr(config_widget, "load_settings", lambda: base_settings())
     monkeypatch.setattr(config_widget, "get_refresh_token", lambda: "refresh")
     assert not open_config()
+
+
+def run_open_config(monkeypatch, result):
+    """Install a dialog that returns ``result`` and record the saved settings."""
+
+    class _Dialog(QDialog):
+        def exec(self):
+            return result
+
+    monkeypatch.setattr(config_widget, "QDialog", _Dialog)
+    monkeypatch.setattr(config_widget, "load_settings", lambda: base_settings())
+    monkeypatch.setattr(config_widget, "get_refresh_token", lambda: "refresh")
+    saved = []
+    monkeypatch.setattr(config_widget, "save_settings", lambda settings: saved.append(settings))
+    return saved
+
+
+def test_open_config_activates_the_selected_library(monkeypatch):
+    saved = run_open_config(monkeypatch, QDialog.DialogCode.Accepted)
+    previous = config_mod.active_library_id()
+    try:
+        assert open_config(library_id="library-a")
+        assert config_mod.active_library_id() == "library-a"
+        assert saved and saved[0].folder_id == "folder"
+    finally:
+        config_mod.activate_library(previous)
+
+
+def test_open_config_activates_the_library_even_when_cancelled(monkeypatch):
+    run_open_config(monkeypatch, QDialog.DialogCode.Rejected)
+    previous = config_mod.active_library_id()
+    try:
+        assert not open_config(library_id="library-b")
+        assert config_mod.active_library_id() == "library-b"
+    finally:
+        config_mod.activate_library(previous)
 
 
 def test_the_auto_upload_box_round_trips_the_setting(monkeypatch):

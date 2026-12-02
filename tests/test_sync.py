@@ -10,9 +10,9 @@ import threading
 import pytest
 
 from onedrive_sync.common.config import Settings
-from onedrive_sync.common.errors import CancelledError, GraphError
+from onedrive_sync.common.errors import CancelledError, GraphError, SyncError
 from onedrive_sync.common.index import INDEX_FILENAME, BookIndex, IndexEntry
-from onedrive_sync.common.models import BookLink, ExportRecord, RemoteItem
+from onedrive_sync.common.models import BookLink, ExportRecord, RemoteItem, SyncResult
 from onedrive_sync.common.reconcile import (
     LocalBook,
     ReconcileEntry,
@@ -38,6 +38,7 @@ def remote(
     deleted=False,
     drive="drive",
     web_url="",
+    e_tag="",
 ):
     return RemoteItem(
         id=item_id,
@@ -48,6 +49,7 @@ def remote(
         is_folder=folder,
         deleted=deleted,
         web_url=web_url,
+        e_tag=e_tag,
     )
 
 
@@ -71,6 +73,7 @@ class FakeGraph:
         self.get_item_calls = []
         self.renamed = []
         self.rename_error = None
+        self.if_matches = []
 
     def list_children(self, drive_id, folder_id, *, on_page=None):
         self.list_calls.append((drive_id, folder_id))
@@ -93,17 +96,30 @@ class FakeGraph:
             raise GraphError(404, "itemNot-found")
         self.download(drive_id, item.id, dest)
 
-    def download(self, drive_id, item_id, dest):
+    def download(self, drive_id, item_id, dest, *, expected_size=0, on_progress=None):
         if self.download_error is not None:
             raise self.download_error
         self.downloaded.append((drive_id, item_id, dest))
+        payload = self.files.get(item_id, b"book")
         with open(dest, "wb") as handle:
-            handle.write(self.files.get(item_id, b"book"))
+            handle.write(payload)
+        if on_progress is not None:
+            on_progress(len(payload))
 
     def upload_file(
-        self, drive_id, parent_id, name, path, *, item_id="", conflict="rename", on_progress=None
+        self,
+        drive_id,
+        parent_id,
+        name,
+        path,
+        *,
+        item_id="",
+        conflict="rename",
+        on_progress=None,
+        if_match="",
     ):
         self.uploaded.append((drive_id, parent_id, name, path, item_id, conflict))
+        self.if_matches.append(if_match)
         with open(path, "rb") as handle:
             self.uploaded_bytes[name] = handle.read()
         self.upload_history.append((name, self.uploaded_bytes[name]))
@@ -197,10 +213,10 @@ class BarrierProbeGraph(FakeGraph):
         self.barrier = threading.Barrier(party, timeout=5)
         self.threads: set[int] = set()
 
-    def download(self, drive_id, item_id, dest):
+    def download(self, drive_id, item_id, dest, **kwargs):
         self.threads.add(threading.get_ident())
         self.barrier.wait()
-        super().download(drive_id, item_id, dest)
+        super().download(drive_id, item_id, dest, **kwargs)
 
 
 class ConcurrencyGraph(FakeGraph):
@@ -445,6 +461,7 @@ def test_scan_forgets_links_to_files_deleted_in_onedrive(tmp_path):
     assert state.get_link(3) is not None
     # The book whose file vanished is offered for upload again.
     assert plan.entry("upload:1").status == "upload"
+    state.close()
 
 
 def test_scan_reports_stale_links_as_absent_when_the_folder_is_empty(tmp_path):
@@ -462,6 +479,7 @@ def test_scan_reports_stale_links_as_absent_when_the_folder_is_empty(tmp_path):
 
     assert [link.book_id for link in engine.stale_links] == [1]
     assert any("no longer in OneDrive" in message for message in messages)
+    state.close()
 
 
 def test_scan_ignores_metadata_failures(tmp_path):
@@ -2082,8 +2100,8 @@ def test_a_failing_index_write_is_retried_with_growing_gaps(tmp_path):
     result = engine.upload_all()
 
     assert result.exported == 4
-    assert result.failed == 2
-    assert graph.index_attempts == 2
+    assert result.failed == 3
+    assert graph.index_attempts == 3
     assert INDEX_FILENAME not in graph.uploaded_bytes
     state.close()
 
@@ -2522,6 +2540,227 @@ def test_upload_books_counts_a_failing_index_write(tmp_path):
     state.close()
 
 
+def test_remote_metadata_downloads_can_be_disabled(tmp_path):
+    graph = FakeGraph()
+    graph.recursive = [remote("new", "arbitrary name.epub")]
+    library = FakeLibrary()
+    _local_book(library, 1, "The Book", "Jane Doe")
+    settings = Settings(drive_id="drive", folder_id="folder", remote_metadata_scan=False)
+
+    def unexpected_read(*_args):
+        raise AssertionError("metadata probing was explicitly disabled")
+
+    engine, state = make_engine(tmp_path, graph, library, settings, metadata_reader=unexpected_read)
+    plan = engine.scan()
+
+    assert any(entry.status == "download" for entry in plan.entries)
+    assert graph.downloaded == []
+    state.close()
+
+
+def test_an_index_from_another_library_is_not_trusted(tmp_path):
+    graph = FakeGraph()
+    graph.recursive = [remote("r", "Jane Doe - The Book.epub")]
+    index = BookIndex(
+        library="another-library",
+        folder_id="folder",
+        books=[IndexEntry(1, graph.recursive[0].name, "r", "drive")],
+    )
+    graph.files["idx"] = index.to_json().encode()
+    graph.recursive.append(remote("idx", INDEX_FILENAME))
+    library = FakeLibrary()
+    _local_book(library, 1, "The Book", "Jane Doe")
+    settings = Settings(drive_id="drive", folder_id="folder")
+    engine, state = make_engine(tmp_path, graph, library, settings, library_id="this-library")
+
+    plan = engine.scan()
+
+    assert plan.index is None
+    assert plan.index_present is False
+    state.close()
+
+
+def test_scan_uses_the_streaming_graph_iterator_when_available(tmp_path):
+    class StreamingGraph(FakeGraph):
+        def __init__(self):
+            super().__init__()
+            self.streamed = False
+
+        def iter_children(self, drive_id, folder_id, *, on_page=None):
+            self.streamed = True
+            if on_page is not None:
+                on_page(list(self.recursive))
+            yield from self.recursive
+
+    graph = StreamingGraph()
+    graph.recursive = [remote("r", "Jane Doe - The Book.epub")]
+    library = FakeLibrary()
+    _local_book(library, 1, "The Book", "Jane Doe")
+    engine, state = make_engine(
+        tmp_path, graph, library, Settings(drive_id="drive", folder_id="folder")
+    )
+
+    plan = engine.scan()
+
+    assert graph.streamed
+    assert graph.list_calls == []
+    assert [item.id for item in plan.remote_items] == ["r"]
+    state.close()
+
+
+def test_scoped_index_never_exposes_the_raw_library_identity(tmp_path):
+    graph = FakeGraph()
+    library = FakeLibrary()
+    engine, state = make_engine(
+        tmp_path,
+        graph,
+        library,
+        Settings(drive_id="drive", folder_id="folder"),
+        library_id="path:C:/Private Library",
+    )
+    state.link_book(BookLink(1, "drive", "r", "book.epub"))
+
+    engine._write_index_from_state()
+
+    payload = graph.uploaded_bytes[INDEX_FILENAME].decode()
+    assert "Private Library" not in payload
+    assert json.loads(payload)["library"] == engine.index_library_id
+    state.close()
+
+
+def test_empty_index_is_unavailable_by_path_without_listing_the_folder(tmp_path):
+    graph = FakeGraph()
+    graph.recursive = [remote("idx", INDEX_FILENAME)]
+    graph.files["idx"] = BookIndex().to_json().encode()
+    library = FakeLibrary()
+    engine, state = make_engine(
+        tmp_path, graph, library, Settings(drive_id="drive", folder_id="folder")
+    )
+
+    assert engine.index_available() is False
+    assert graph.list_calls == []
+    assert graph.get_item_calls == []
+    state.close()
+
+
+def test_local_change_uploads_with_the_remote_etag_precondition(tmp_path):
+    graph = FakeGraph()
+    item = remote("r", "Jane Doe - The Book.epub", size=4, e_tag="old-tag")
+    graph.recursive = [item]
+    library = FakeLibrary()
+    _local_book(library, 1, "The Book", "Jane Doe")
+    settings = Settings(drive_id="drive", folder_id="folder", upload_workers=1)
+    engine, state = make_engine(tmp_path, graph, library, settings)
+    state.mark_exported(ExportRecord(1, "epub", "drive", "r", item.name, "old-tag", 4, 9.0))
+
+    plan = engine.scan()
+    row = next(entry for entry in plan.entries if entry.status == "upload_update")
+    result = engine.apply_plan(plan, [row])
+
+    assert result.exported == 1
+    assert graph.if_matches[0] == "old-tag"
+    assert state.get_export(1, "epub").item_id == "uploaded"
+    state.close()
+
+
+def test_an_unresolved_conflict_never_overwrites_either_side(tmp_path):
+    graph = FakeGraph()
+    item = remote("r", "Jane Doe - The Book.epub", size=4, e_tag="remote-new")
+    graph.recursive = [item]
+    library = FakeLibrary()
+    _local_book(library, 1, "The Book", "Jane Doe")
+    engine, state = make_engine(
+        tmp_path,
+        graph,
+        library,
+        Settings(drive_id="drive", folder_id="folder"),
+        update_book=lambda *_args: pytest.fail("conflict must not replace calibre"),
+    )
+    state.mark_exported(ExportRecord(1, "epub", "drive", "r", item.name, "old", 4, 9.0))
+
+    plan = engine.scan()
+    row = next(entry for entry in plan.entries if entry.status == "conflict")
+    assert not row.default_selected
+    result = engine.apply_plan(plan, [row])
+
+    assert result.failed == 1
+    assert result.exported == result.updated == result.imported == 0
+    assert graph.uploaded == []
+    assert graph.downloaded == []
+    state.close()
+
+
+def test_remote_change_replaces_the_existing_format_and_refreshes_the_baseline(tmp_path):
+    graph = FakeGraph()
+    item = remote("r", "Jane Doe - The Book.epub", size=4, e_tag="remote-new")
+    graph.recursive = [item]
+    library = FakeLibrary()
+    _local_book(library, 1, "The Book", "Jane Doe")
+    settings = Settings(drive_id="drive", folder_id="folder")
+    updates = []
+    engine, state = make_engine(
+        tmp_path,
+        graph,
+        library,
+        settings,
+        update_book=lambda book_id, path, fmt: updates.append((book_id, path, fmt)) or book_id,
+    )
+    state.mark_exported(ExportRecord(1, "epub", "drive", "r", item.name, "before", 4, 10.0))
+
+    plan = engine.scan()
+    row = next(entry for entry in plan.entries if entry.status == "remote_changed")
+    result = engine.apply_plan(plan, [row])
+
+    assert result.updated == 1
+    assert result.imported == 0
+    assert updates[0][0] == 1
+    assert updates[0][2] == "epub"
+    assert state.is_imported("drive", "r")
+    assert state.get_export(1, "epub").e_tag == "remote-new"
+    assert state.get_link(1).item_id == "r"
+    state.close()
+
+
+def test_rebuild_index_links_existing_files_without_transferring_books(tmp_path):
+    graph = FakeGraph()
+    graph.recursive = [remote("r", "Jane Doe - The Book.epub", size=4)]
+    library = FakeLibrary()
+    _local_book(library, 1, "The Book", "Jane Doe")
+    settings = Settings(drive_id="drive", folder_id="folder")
+    engine, state = make_engine(tmp_path, graph, library, settings)
+
+    result = engine.rebuild_index()
+
+    assert result.indexed == 1
+    assert result.exported == result.imported == result.deleted == 0
+    assert state.get_link(1).item_id == "r"
+    assert [name for name, _payload in graph.upload_history] == [INDEX_FILENAME]
+    assert graph.downloaded == []
+    state.close()
+
+
+def test_download_records_the_import_before_the_remote_rename(tmp_path):
+    graph = FakeGraph()
+    graph.recursive = [remote("new", "arbitrary.epub")]
+    library = FakeLibrary()
+    settings = Settings(drive_id="drive", folder_id="folder")
+    engine, state = make_engine(tmp_path, graph, library, settings, add_book=lambda _path: 123)
+    seen = []
+    original = engine._rename_imported
+
+    def after_import_is_recorded(*args):
+        assert state.is_imported("drive", "new")
+        seen.append(True)
+        return original(*args)
+
+    engine._rename_imported = after_import_is_recorded
+    entry = ReconcileEntry(key="remote:drive:new", status="download", remote=graph.recursive[0])
+    with tempfile.TemporaryDirectory(dir=tmp_path) as directory:
+        engine._apply_download(entry, directory, 0, SyncResult())
+    assert seen == [True]
+    state.close()
+
+
 def test_an_engine_without_an_adder_refuses_to_import(tmp_path):
     """The automatic pass only uploads; it can never add a book to calibre."""
     graph = FakeGraph()
@@ -2537,4 +2776,220 @@ def test_an_engine_without_an_adder_refuses_to_import(tmp_path):
     assert result.failed == 1
     assert "does not import books" in result.errors[0]
     assert state.get_link(1) is None
+    state.close()
+
+
+def test_rebuild_index_aborts_before_touching_onedrive(tmp_path):
+    graph = FakeGraph()
+    library = FakeLibrary()
+    _local_book(library, 1, "The Book", "Jane Doe")
+    engine, state = make_engine(
+        tmp_path,
+        graph,
+        library,
+        Settings(drive_id="drive", folder_id="folder"),
+        should_abort=lambda: True,
+    )
+
+    result = engine.rebuild_index()
+
+    assert result.cancelled
+    assert result.errors == ["Sync cancelled."]
+    assert graph.list_calls == []
+    assert graph.uploaded == []
+    assert graph.downloaded == []
+    state.close()
+
+
+def test_rebuild_index_aborts_after_listing_without_writing_anything(tmp_path):
+    graph = FakeGraph()
+    graph.recursive = [remote("r", "Jane Doe - The Book.epub", size=4)]
+    library = FakeLibrary()
+    _local_book(library, 1, "The Book", "Jane Doe")
+    checks = []
+
+    def should_abort():
+        checks.append(True)
+        return len(checks) > 1  # the second check is the one after the listing
+
+    engine, state = make_engine(
+        tmp_path,
+        graph,
+        library,
+        Settings(drive_id="drive", folder_id="folder"),
+        should_abort=should_abort,
+    )
+
+    result = engine.rebuild_index()
+
+    assert result.cancelled
+    assert len(checks) == 2
+    assert graph.list_calls == [("drive", "folder")]
+    assert graph.uploaded == []
+    assert graph.downloaded == []
+    assert state.get_link(1) is None
+    state.close()
+
+
+def test_rebuild_index_counts_rows_it_cannot_link(tmp_path):
+    # One linked book, one removable duplicate, one unknown remote file and one
+    # book without a supported format: only the linked row may be counted.
+    graph = FakeGraph()
+    graph.recursive = [
+        remote("kept", "Jane Doe - The Book (1).epub", size=4),
+        remote("extra", "Jane Doe - The Book (1).pdf", size=4),
+        remote("unrelated", "Zzz Unrelated File.epub", size=4),
+    ]
+    library = FakeLibrary()
+    _local_book(library, 1, "The Book", "Jane Doe", fmt="epub")
+    _local_book(library, 2, "No Supported Format", "N. Author", fmt="mobi")
+    engine, state = make_engine(
+        tmp_path, graph, library, Settings(drive_id="drive", folder_id="folder")
+    )
+
+    result = engine.rebuild_index()
+
+    assert result.indexed == 1
+    assert result.skipped == 3
+    assert state.get_link(1).item_id == "kept"
+    assert state.get_link(2) is None
+    assert [name for name, _payload in graph.upload_history] == [INDEX_FILENAME]
+    assert graph.downloaded == []
+    state.close()
+
+
+def test_export_baselines_stay_empty_for_a_state_without_export_records(tmp_path):
+    engine, state = make_engine(
+        tmp_path,
+        FakeGraph(),
+        FakeLibrary(),
+        Settings(drive_id="drive", folder_id="folder"),
+    )
+    # Stand-ins (and any future state) need not expose ``all_exports``.
+    engine.state = object()
+
+    assert engine._export_baselines() == {}
+    state.close()
+
+
+def test_persist_upload_writes_state_without_transaction_support(tmp_path):
+    class BareState:
+        """A stand-in with only the write methods ``_persist_upload`` needs."""
+
+        def __init__(self) -> None:
+            self.exports = []
+            self.links = []
+
+        def mark_exported(self, record):
+            self.exports.append(record)
+
+        def link_book(self, link):
+            self.links.append(link)
+
+    notified = []
+    engine, state = make_engine(
+        tmp_path,
+        FakeGraph(),
+        FakeLibrary(),
+        Settings(drive_id="drive", folder_id="folder"),
+        link_book=notified.append,
+    )
+    engine.state = BareState()
+    record = ExportRecord(7, "epub", "drive", "item", "name.epub", "tag", 4, 9.0)
+
+    engine._persist_upload(record, remote("item", "name.epub", size=4, e_tag="tag"))
+
+    assert engine.state.exports == [record]
+    assert [(link.book_id, link.item_id) for link in engine.state.links] == [(7, "item")]
+    assert [(link.book_id, link.item_id) for link in notified] == [(7, "item")]
+    assert engine._index_dirty
+    state.close()
+
+
+def test_a_pass_without_an_updater_refuses_a_remote_update(tmp_path):
+    graph = FakeGraph()
+    graph.files["r"] = b"book"
+    library = FakeLibrary()
+    engine, state = make_engine(
+        tmp_path, graph, library, Settings(drive_id="drive", folder_id="folder")
+    )
+    local = LocalBook(book_id=1, title="The Book", authors="Jane Doe", formats=("epub",))
+    entry = ReconcileEntry(
+        key="remote_changed:1:r",
+        status="remote_changed",
+        local=local,
+        remote=remote("r", "The Book.epub", size=4),
+    )
+
+    with tempfile.TemporaryDirectory(dir=tmp_path) as directory:
+        with pytest.raises(SyncError, match="cannot replace calibre formats"):
+            engine._apply_remote_update(entry, directory, 0, SyncResult())
+
+    assert [item_id for _drive, item_id, _dest in graph.downloaded] == ["r"]
+    state.close()
+
+
+def test_remote_update_rows_need_both_a_local_book_and_a_remote_item(tmp_path):
+    graph = FakeGraph()
+    library = FakeLibrary()
+    engine, state = make_engine(
+        tmp_path, graph, library, Settings(drive_id="drive", folder_id="folder")
+    )
+    local = LocalBook(book_id=1, title="The Book", formats=("epub",))
+    remote_file = remote("r", "The Book.epub", size=4)
+
+    with tempfile.TemporaryDirectory(dir=tmp_path) as directory:
+        for entry in (
+            ReconcileEntry(key="k", status="remote_changed", local=local),
+            ReconcileEntry(key="k", status="remote_changed", remote=remote_file),
+        ):
+            with pytest.raises(SyncError, match="No linked calibre book"):
+                engine._apply_remote_update(entry, directory, 0, SyncResult())
+
+    assert graph.downloaded == []
+    state.close()
+
+
+def test_remote_update_is_a_typed_error_when_calibre_rejects_the_file(tmp_path):
+    graph = FakeGraph()
+    graph.files["r"] = b"book"
+    library = FakeLibrary()
+    engine, state = make_engine(
+        tmp_path,
+        graph,
+        library,
+        Settings(drive_id="drive", folder_id="folder"),
+        update_book=lambda *_args: None,
+    )
+    local = LocalBook(book_id=1, title="The Book", formats=("epub",))
+    entry = ReconcileEntry(
+        key="remote_changed:1:r",
+        status="remote_changed",
+        local=local,
+        remote=remote("r", "The Book.epub", size=4),
+    )
+
+    with tempfile.TemporaryDirectory(dir=tmp_path) as directory:
+        with pytest.raises(SyncError, match="did not accept the updated book file"):
+            engine._apply_remote_update(entry, directory, 0, SyncResult())
+
+    # The rejected update leaves no import/export baseline behind.
+    assert not state.is_imported("drive", "r")
+    assert state.get_export(1, "epub") is None
+    state.close()
+
+
+def test_write_index_from_state_without_usable_links_writes_nothing(tmp_path):
+    graph = FakeGraph()
+    engine, state = make_engine(
+        tmp_path,
+        graph,
+        FakeLibrary(),
+        Settings(drive_id="drive", folder_id="folder"),
+    )
+    # A link without item id and name cannot describe a file in the folder.
+    state.link_book(BookLink(1, "drive", "", ""))
+
+    assert engine._write_index_from_state() is None
+    assert graph.uploaded == []
     state.close()

@@ -2,10 +2,20 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import types
 
-from onedrive_sync.gui.library import CalibreLibrary, add_book_to_library, read_metadata
+import pytest
+
+from onedrive_sync.gui.library import (
+    CalibreLibrary,
+    add_book_to_library,
+    library_display_name,
+    library_identity,
+    read_metadata,
+    update_book_format,
+)
 
 
 class FakeApi:
@@ -18,6 +28,8 @@ class FakeApi:
         self.add_result = [7]
         self.identifiers_calls = []
         self.field_calls = []
+        self.format_writes = []
+        self.reject_replace = False
 
     def all_book_ids(self):
         return self.books
@@ -34,6 +46,11 @@ class FakeApi:
     def add_books(self, records, add_duplicates=True):
         self.added.append((records, add_duplicates))
         return self.add_result, []
+
+    def add_format(self, book_id, fmt, stream, replace=False):
+        if self.reject_replace:
+            raise TypeError("legacy signature")
+        self.format_writes.append((book_id, fmt, stream.read(), replace))
 
     def set_identifiers(self, book_id, identifiers):
         self.identifiers_calls.append((book_id, dict(identifiers)))
@@ -72,12 +89,16 @@ class FakeDb:
     def __init__(self) -> None:
         self.new_api = FakeApi()
         self.format_calls = []
+        self.format_writes = []
         self.format_path = None
         self.library_path = "C:/Books"
 
     def format(self, book_id, fmt, as_file=False):
         self.format_calls.append((book_id, fmt, as_file))
         return self.format_path
+
+    def add_format(self, book_id, fmt, stream, replace=False):
+        self.format_writes.append((book_id, fmt, stream.read(), replace))
 
 
 class FakeGui:
@@ -97,6 +118,91 @@ class FakeGui:
     @property
     def tags_view(self):
         return types.SimpleNamespace(recount=lambda: setattr(self, "tags_recounted", 1))
+
+
+def test_library_identity_prefers_uuid_and_falls_back_to_path():
+    gui = FakeGui()
+    expected = f"path:{os.path.normcase(os.path.realpath('C:/Books'))}"
+    assert library_identity(gui) == expected
+    assert library_display_name(gui) == "C:/Books"
+    gui.current_db.new_api.library_id = "stable-uuid"
+    assert library_identity(gui) == "uuid:stable-uuid"
+    gui.current_db.new_api.library_id = ""
+    gui.current_db.new_api.library_path = ""
+    gui.current_db.library_path = ""
+    assert library_identity(gui) == ""
+    assert library_display_name(gui) == "Calibre library"
+
+
+def test_library_identity_ignores_optional_attributes_that_raise():
+    class Exploding:
+        """Stand-in for a calibre API whose optional properties blow up."""
+
+        @property
+        def library_id(self):
+            raise RuntimeError("uuid unavailable")
+
+        @property
+        def library_uuid(self):
+            raise RuntimeError("uuid unavailable")
+
+        @property
+        def uuid(self):
+            raise RuntimeError("uuid unavailable")
+
+        @property
+        def library_path(self):
+            raise RuntimeError("path unavailable")
+
+        @property
+        def path(self):
+            raise RuntimeError("path unavailable")
+
+    gui = types.SimpleNamespace(
+        current_db=types.SimpleNamespace(new_api=Exploding(), library_path="C:/Books")
+    )
+    expected = f"path:{os.path.normcase(os.path.realpath('C:/Books'))}"
+    # Every uuid probe raised, the path on the db is still usable.
+    assert library_identity(gui) == expected
+    # The api raised on its path too; the db fallback answered.
+    assert library_display_name(gui) == "C:/Books"
+
+    # Nothing usable on either object: neutral defaults instead of an error.
+    broken = types.SimpleNamespace(current_db=Exploding())
+    assert library_identity(broken) == ""
+    assert library_display_name(broken) == "Calibre library"
+
+
+def test_update_format_reraises_without_any_calibre_write_path(tmp_path):
+    gui = FakeGui()
+    gui.current_db.new_api.reject_replace = True
+    # Neither the modern api nor the legacy db accepts add_format(replace=True).
+    gui.current_db.add_format = None
+    path = tmp_path / "book.epub"
+    path.write_bytes(b"data")
+
+    with pytest.raises(TypeError, match="legacy signature"):
+        update_book_format(gui, 1, str(path), "epub")
+
+
+def test_update_format_uses_the_captured_database_api(tmp_path):
+    path = tmp_path / "updated.epub"
+    path.write_bytes(b"new book")
+    gui = FakeGui()
+    library = CalibreLibrary(gui)
+    assert library.update_format(1, str(path), "epub") == 1
+    api = gui.current_db.new_api
+    assert api.format_writes == [(1, "EPUB", b"new book", True)]
+
+    api.reject_replace = True
+    assert update_book_format(gui, 2, str(path), ".epub") == 2
+    assert gui.current_db.format_writes[-1][1] == "EPUB"
+
+
+def test_update_format_requires_an_extension(tmp_path):
+    path = tmp_path / "book"
+    path.write_bytes(b"data")
+    assert update_book_format(FakeGui(), 1, str(path), "") is None
 
 
 def test_library_metadata():

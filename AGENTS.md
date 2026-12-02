@@ -70,7 +70,7 @@ Hard product constraints:
 │   │   ├── auth_dialog.py         # device-code sign-in dialog
 │   │   ├── config_widget.py       # configuration dialog
 │   │   ├── folder_picker.py       # Graph-backed OneDrive folder browser
-│   │   ├── library.py             # calibre DB adapter + add-book/identifier helper
+│   │   ├── library.py             # DB identity/adapter + add/update format + identifiers
 │   │   ├── library_watch.py       # calibre DB listener for newly created books
 │   │   ├── review_dialog.py       # matching window (bulk actions + row upload/download/delete)
 │   │   └── sync_job.py            # ThreadedJob (index/scan/apply/task) + GUI-thread marshalling
@@ -102,7 +102,13 @@ Hard product constraints:
    `transport` / `downloader` / `_open` seams so tests never touch Microsoft; do
    not call `urllib` directly from the engine or GUI. Every transport failure
    (timeout, reset, refused connection) is normalised into `HttpError(status=0)`
-   so the OAuth and Graph layers can retry it. The redirect handler there restores
+   so the OAuth and Graph layers can retry it. Throttling (`429`) and transient
+   `500/502/503/504` responses use bounded exponential backoff + jitter and honour
+   `Retry-After`; retries stay method-aware (no blind POST/new-file rename PUT,
+   guarded `If-Match` PUT only). Chunk uploads resume from `nextExpectedRanges`
+   or session status. Downloads stream to `.part` with cumulative progress +
+   optional size verification, then `os.replace`; partials are cleaned and never
+   double-count bytes. The redirect handler there restores
    the bearer token for Microsoft storage hosts, because OneDrive answers
    `/content` with a `302` to `*.files.1drv.com` and Python drops the header
    cross-host; redirects outside `REDIRECT_TRUSTED_SUFFIXES` lose it.
@@ -151,6 +157,12 @@ report to compare against). To check patch coverage locally, run
 `pytest --cov --cov-report=xml` and look up the added lines of the diff in
 `coverage.xml`; `0` hits means the line needs a test.
 
+`tests/test_scale.py` covers direct-id matching and index-write batching; its
+1k/10k/50k timing cases require `ONEDRIVE_SYNC_BENCHMARKS=1`.
+`tests/test_live_smoke.py` is skipped unless `ONEDRIVE_SYNC_LIVE_TESTS=1`, a real
+calibre/refresh token and an empty disposable OneDrive folder are supplied. It is
+never part of CI; see `CONTRIBUTING.md` for the safety protocol.
+
 ## Commit & release conventions
 
 - Commits and PR titles **must** follow
@@ -176,6 +188,14 @@ report to compare against). To check patch coverage locally, run
   accounts. Never add a client secret.
 - Scopes: `offline_access Files.ReadWrite.All User.Read`. `offline_access`
   yields the refresh token; the access token is cached in memory only.
+- `gui.library.library_identity` supplies a stable calibre-library id (UUID,
+  canonical path fallback). `common.config.activate_library` selects that
+  library's destination/transfer profile in the shared JSON settings.
+  `default_state_path(library_id, drive_id, folder_id)` gives the real GUI flow a
+  separate, hash-named SQLite store per library+destination; the unscoped
+  `state.sqlite` is retained for tests/legacy callers. Calibre book ids must
+  never be used across these stores. `library_changed` rebinds the DB listener
+  and late writes use captured `CalibreLibrary` adapters, never the new current db.
 - `AuthManager` refreshes on expiry and retries one Graph request after a 401.
   `ConfigTokenStore` persists the refresh token (keyring if available, otherwise
   calibre JSON config).
@@ -188,16 +208,26 @@ report to compare against). To check patch coverage locally, run
 - Exports always go directly into the selected folder. There is no export
   subfolder: `SyncEngine._ensure_export_folder` resolves the selected folder with
   `graph.get_item` and uploads into it.
-- `SyncEngine._list_folder` is the only listing path. It calls
-  `graph.list_children` and drops `deleted` items; recursive listing, delta
-  links and subfolder traversal must not come back. A folder with no calibre
-  index is handled by the action's clear+upload offer, never by guessing.
+- `SyncEngine._list_folder` is the only sync-listing path. It streams
+  `graph.iter_children` (the list-returning `list_children` remains for UI/legacy
+  callers), drops `deleted` items, and does not retain raw Graph pages; recursive
+  listing, delta
+  links and subfolder traversal must not come back. A folder with no usable
+  calibre index gets the safe adopt/review offer first; clear+upload is a second
+  explicitly destructive recovery option, never the default. `rebuild_index`
+  links existing files and writes only the index, without transferring books.
 - Import state stores `(drive_id, item_id)` so remote files are never imported
   twice. Export state stores `(book_id, format)` plus the remote item id so
   updates replace the same file. A scan prunes the links of the selected drive
   whose item id is missing from the listing (and the action clears the calibre
   `onedrive` identifier of those books), so deleting files in OneDrive by hand is
   picked up on the next scan instead of leaving the books marked as linked.
+  `StateStore.transaction()` groups export/link records into one commit. Export
+  baselines (`all_exports`) preserve local mtime/size and the last uploaded ETag;
+  reconciliation uses them for `upload_update`, `remote_changed` and `conflict`.
+  Local updates send the listed remote ETag as `If-Match`; conflicts need an
+  explicit direction in the review UI. A remote download-update replaces the
+  existing calibre format on the GUI thread and refreshes both baselines.
 - A downloaded file is renamed in OneDrive the way an upload would have named
   it. `_apply_download` (shared by `download_all` and the review window's
   download rows) calls `_rename_imported` after the book is in calibre: the
@@ -207,7 +237,10 @@ report to compare against). To check patch coverage locally, run
   and the window's row are all written with the renamed item. The rename is
   best-effort: an existing target name (Graph 409) or any other Graph error
   keeps the old name and lands in the result's errors — the import itself
-  already succeeded, so it is never counted as a failure. The review window
+  already succeeded, so it is never counted as a failure. The first import record
+  is committed immediately after calibre returns the new book id and **before**
+  this cosmetic rename, closing the crash window that otherwise imports a second
+  copy on the next pass. The review window
   previews the new name on every download row: `_annotate_rename_previews`
   (run by `scan` and `_rebuild_plan`) sets the row's note to
   `rename_preview(title, authors, extension)` — the probed title/authors, the
@@ -220,15 +253,19 @@ report to compare against). To check patch coverage locally, run
 - The index file `calibre-onedrive-index.json` in the selected folder
   (`common.index`) maps `(drive_id, item_id)` and the unique filename to the
   calibre book id, so a scan against a folder filled by an earlier export is
-  deterministic. A missing, empty or broken index is not an error for the scan
-  (it falls back to the per-row heuristics), but `SyncEngine.index_available()`
-  reports it as absent so the action can offer a fresh upload.
+  deterministic. New scoped indexes also carry a SHA-256 `library` fingerprint
+  (never the raw local UUID/path) and `folder_id`;
+  `BookIndex.belongs_to` rejects another library's baseline. A missing, empty,
+  broken or mismatched index is not an error for the scan (it falls back to the
+  per-row heuristics), `SyncEngine.index_available()` reports it as absent, and
+  the action offers safe adoption or explicit fresh upload.
 - **The index is written during the pass, not after it.** `SyncEngine` keeps
   `_index_dirty` (set by `_persist_link` and by a delete) and `_index_item` (the
   file as the listing found it, so a rewrite replaces it in place instead of
-  creating `(1)` copies), and `_flush_index` pushes it: after every finished
-  upload batch, after every import, after every review row, and on the
-  cancellation path — closing the window mid-upload must leave a folder that
+  creating `(1)` copies), and `_flush_index` pushes it. Small passes retain the
+  book-by-book checkpoint; after `INDEX_DEBOUNCE_AFTER` links, intermediate writes
+  are batched by `INDEX_BATCH_SIZE`, while completion and every cancellation path
+  force a final write. Closing the window mid-upload must leave a folder that
   describes itself, which is what turns an abort into a pause. A failed write is
   retried with growing gaps (1, 2, 4 books) so a dead endpoint cannot cost one
   request per book; `upload_all` counts the failure, `apply_plan` and
@@ -246,15 +283,25 @@ report to compare against). To check patch coverage locally, run
   ``author_conflict``) — that is what keeps same-titled series (podcast
   episodes with different guests) from collapsing into one book; a filename
   candidate that names a matching author still scores at full strength.
-- The toolbar click flow in `gui/action.py` is: `_settings_for` →
-  `_prepare_engine` → `_ensure_folder` (the stored folder is used as-is;
-  `_pick_folder` → `_remember_folder` only when none is stored) → `_open_window`
+  Plugin-generated `… (book id).ext` names use a linear direct-id grouping path
+  before the fuzzy matcher; cache every computed pair score/rank within a plan so
+  conflict-heavy rounds never repeat that work. Keep this fast path ahead of any
+  future candidate index. `Settings.remote_metadata_scan` disables full-file
+  metadata downloads without changing conservative filename matching.
+- The toolbar click flow in `gui/action.py` is: activate the current library →
+  `_defer_until_auto_finishes` when needed → `_settings_for` →
+  `_prepare_engine` → `_ensure_folder` → `_rebind_destination` after a new
+  selection (the stored folder is used as-is; `_pick_folder` → `_remember_folder`
+  only when none is stored) → `_open_window`
   (the review window is shown **first**, so every later step is visible) →
   `_check_index` (`start_index_job` runs `SyncEngine.index_available()` off the
   GUI thread) → `_on_index_checked`. An index starts the scan into the open
-  window; otherwise `_offer_fresh_upload` asks once, parented to that window, and
-  on *Yes* starts the `clear_backup` → `upload_all` chain right there
-  (`_next_task`), in the open window. A Graph 404 during the check means the
+  window; otherwise `_offer_folder_adoption` proposes a non-destructive scan
+  first. Only its *No* reaches `_offer_fresh_upload`, whose explicit *Yes* starts
+  the `clear_backup` → `upload_all` chain (`_next_task`) in the open window.
+  `_defer_until_auto_finishes` aborts cooperatively, then waits for the automatic
+  job callback/watchdog before running one pending manual continuation; never
+  start another writer at the abort call itself. A Graph 404 during the check means the
   stored folder is gone: `_reselect_folder` asks for a new one and reopens the
   window. The review window is **non-modal** — `_open_window` uses `show()` and
   the flow ends in `_on_review_finished` (the dialog's `finished` signal), so a
@@ -297,9 +344,10 @@ report to compare against). To check patch coverage locally, run
   uploaded back as a second copy. The pass uses `_build_engine`, which the manual
   flow shares, runs in an `UploadBooksJob`, and reports to the log and the status
   bar only — no window, no modal box. While a manual job runs, the batch waits
-  (the timer is re-armed) instead of writing the same state concurrently, and a
-  manual click kills a running automatic pass first. `shutting_down` stops the
-  listener (`Cache.remove_listener`, with a strong reference to the bound method
+  (the timer is re-armed) instead of writing the same state concurrently. A
+  manual operation stores one continuation for the automatic completion callback
+  (with `_auto_wait_timer` watchdog), and closing the review window clears it.
+  `shutting_down` stops the listener (`Cache.remove_listener`, with a strong reference to the bound method
   because calibre keeps only a weakref). `Settings.auto_upload_new_books`
   switches the whole thing off; the watcher stays installed, the toggle is read
   when the batch is drained.
@@ -315,7 +363,13 @@ report to compare against). To check patch coverage locally, run
   own request into `UploadJob.seconds`) and land in the review window's **Transfer**
   column; the status line keeps the aggregate rate, which is why
   `ReviewDialog.set_plan` checks `_busy()` and not `_scanning` before it touches
-  the status line.
+  the status line and incrementally inserts/updates/moves rows by key rather than
+  clearing the whole tree. Search/status filters do not discard hidden checkbox
+  state, native column sorting stays enabled, and the context label names the
+  library, account and folder. Conflict rows have a Choice selector and are not
+  returned by `selected_entries()` until its direction is explicit.
+  `SyncResult.failed_keys` powers **Retry failed**; **Save error report…** writes
+  the complete diagnostics through `common.errors.write_error_report`.
 - **Uploads run in a bounded pool, everything around them stays serial.**
   `SyncEngine._upload_entries` is the only upload loop (`upload_all` and the
   upload rows of `apply_plan` both go through it). It prepares a book on the
@@ -336,15 +390,16 @@ report to compare against). To check patch coverage locally, run
   the same worker count: `_probe_download` does the Graph download + the pure
   metadata parse in a worker, while the cache check and `set_remote_metadata`
   stay on the caller's thread; a cancel stops queueing probes the same way.
-- Listing is streamed: `GraphClient.list_children(..., on_page=...)` reports every
+- Listing is streamed: `GraphClient.iter_children(..., on_page=...)` reports every
   Graph page, `SyncEngine.scan` turns each page into a `listing` plan snapshot and
   raises `CancelledError` from the page callback, so closing the window stops a
   scan of a huge folder. `SyncEngine._load_index_by_path` reads the index file
   through `graph.download_path` in one request — a folder with thousands of files
   is never listed just to find it.
 - The review window's bulk buttons map to engine methods through `TaskJob`:
-  `upload_all` (uploads missing books, links existing files, writes the index),
-  `download_all` (imports every not-yet-imported ebook and deliberately keeps
+  `rebuild_index` (links matched files only), `upload_all` (uploads new/local-
+  changed books, links existing files, writes the index), `download_all`
+  (imports every not-yet-imported ebook and deliberately keeps
   duplicates for calibre's Find Duplicates plugin), and `clear_backup` (deletes
   every direct child after the dialog's confirmation, then
   `state.forget_drive` and the action clears the calibre `onedrive`
@@ -355,9 +410,10 @@ report to compare against). To check patch coverage locally, run
   forwarded by `ScanJob`) into the open window while the worker runs. Closing the
   window aborts the scan (`job.abort`). There is no other entry point into the
   engine.
-- `config_widget.py` only exposes the client ID, sign-in, folder, export format,
-  parallel uploads, the automatic upload of newly added books and the debug
-  toggle. The remaining `Settings` fields (`export_subfolder`, `export_directly`,
+- `config_widget.py` only exposes the client ID, sign-in, folder, export format
+  (EPUB/PDF fallback or EPUB/PDF/AZW3/MOBI/FB2/CBZ/TXT), parallel uploads, the
+  automatic upload of newly added books, full-file remote metadata probing and
+  the debug toggle. The remaining legacy `Settings` fields (`export_subfolder`, `export_directly`,
   `export_enabled`, `import_enabled`, `auto_sync`, `sync_interval_minutes`) are
   legacy compatibility only — do not wire them back into behaviour.
 

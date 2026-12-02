@@ -181,14 +181,21 @@ def test_get_item_and_root():
 
 def test_download_uses_downloader(tmp_path):
     calls = []
+
+    def downloader(url, path, **kwargs):
+        calls.append((url, path, kwargs))
+        with open(path, "wb") as handle:
+            handle.write(b"book")
+
     auth = FakeAuth()
     graph_client = GraphClient(
         auth,
         transport=Transport(lambda *_args: {}),
-        downloader=lambda url, path, **kwargs: calls.append((url, path, kwargs)),
+        downloader=downloader,
     )
     graph_client.download("d", "i", str(tmp_path / "book.epub"))
     assert calls[0][0].endswith("/items/i/content")
+    assert calls[0][1].endswith(".part")
     assert calls[0][2]["headers"]["Authorization"] == "Bearer token"
 
 
@@ -196,11 +203,13 @@ def test_download_retries_after_401(tmp_path):
     state = {"calls": 0}
     headers = []
 
-    def downloader(_url, _path, **kwargs):
+    def downloader(_url, path, **kwargs):
         state["calls"] += 1
         headers.append(kwargs["headers"])
         if state["calls"] == 1:
             raise HttpError(401, b"expired")
+        with open(path, "wb") as handle:
+            handle.write(b"book")
 
     auth = FakeAuth()
     graph_client = GraphClient(auth, downloader=downloader)
@@ -423,7 +432,7 @@ def test_a_stalled_read_is_retried():
             raise HttpError(0, "The read operation timed out")
         return {"id": "i", "name": "ebook", "folder": {}}
 
-    graph_client, _auth = client(handler, sleep=sleeps.append)
+    graph_client, _auth = client(handler, sleep=sleeps.append, jitter=lambda: 1.0)
     item = graph_client.get_item("d", "i")
 
     assert item.name == "ebook"
@@ -441,7 +450,7 @@ def test_a_stalled_rename_is_retried():
             raise HttpError(0, "The read operation timed out")
         return {"id": "i", "name": "new.epub", "file": {}}
 
-    graph_client, _auth = client(handler, sleep=sleeps.append)
+    graph_client, _auth = client(handler, sleep=sleeps.append, jitter=lambda: 1.0)
     item = graph_client.rename_item("d", "i", "new.epub")
 
     assert item.name == "new.epub"
@@ -455,7 +464,7 @@ def test_retries_are_bounded_and_reported():
     def handler(_method, _url, _kwargs):
         raise HttpError(0, "connection reset")
 
-    graph_client, _auth = client(handler, sleep=sleeps.append)
+    graph_client, _auth = client(handler, sleep=sleeps.append, jitter=lambda: 1.0)
     with pytest.raises(GraphError) as caught:
         graph_client.get_item("d", "i")
 
@@ -487,15 +496,18 @@ def test_download_retries_a_stalled_stream(tmp_path):
     sleeps = []
     state = {"calls": 0}
 
-    def downloader(_url, _path, **_kwargs):
+    def downloader(_url, path, **_kwargs):
         state["calls"] += 1
         if state["calls"] < 3:
             raise HttpError(0, "The read operation timed out")
+        with open(path, "wb") as handle:
+            handle.write(b"book")
 
     graph_client = GraphClient(
         FakeAuth(),
         downloader=downloader,
         sleep=sleeps.append,
+        jitter=lambda: 1.0,
     )
     graph_client.download("d", "i", str(tmp_path / "book.epub"))
 
@@ -529,22 +541,33 @@ def test_a_path_with_spaces_is_percent_encoded():
 
 
 def test_download_reports_a_server_error(tmp_path):
+    calls = []
+
     def downloader(_url, _path, **_kwargs):
+        calls.append(1)
         raise HttpError(500, b"server exploded")
 
-    graph_client = GraphClient(FakeAuth(), downloader=downloader)
+    graph_client = GraphClient(FakeAuth(), downloader=downloader, sleep=lambda _seconds: None)
     with pytest.raises(GraphError) as caught:
         graph_client.download("d", "i", str(tmp_path / "book.epub"))
 
     assert caught.value.status == 500
+    # 500 is transient, so it is attempted the bounded number of times.
+    assert len(calls) == graph.TRANSPORT_RETRIES
 
 
 def test_download_path_streams_the_root_content(tmp_path):
     calls = []
+
+    def downloader(url, path, **kwargs):
+        calls.append((url, path, kwargs))
+        with open(path, "wb") as handle:
+            handle.write(b"index")
+
     graph_client = GraphClient(
         FakeAuth(),
         transport=Transport(lambda *_args: {}),
-        downloader=lambda url, path, **kwargs: calls.append((url, path, kwargs)),
+        downloader=downloader,
     )
     graph_client.download_path("d", "/Books/index.json", str(tmp_path / "index.json"))
 
@@ -572,3 +595,493 @@ def test_list_children_reports_every_page():
 
     assert [child.name for child in children] == ["a.epub", "b.epub"]
     assert [[child.name for child in page] for page in seen] == [["a.epub"], ["b.epub"]]
+
+
+# -- HTTP 429 / transient retries -------------------------------------------
+
+
+def test_a_429_honours_retry_after():
+    sleeps = []
+    state = {"calls": 0}
+
+    def handler(_method, _url, _kwargs):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            return HttpError(429, b"slow down", {"Retry-After": "5"})
+        return {"id": "i", "name": "ebook", "folder": {}}
+
+    graph_client, _auth = client(handler, sleep=sleeps.append, jitter=lambda: 1.0)
+    item = graph_client.get_item("d", "i")
+
+    assert item.name == "ebook"
+    assert sleeps == [5.0]
+
+
+def test_a_retry_after_below_the_backoff_still_waits_for_the_backoff():
+    sleeps = []
+    state = {"calls": 0}
+
+    def handler(_method, _url, _kwargs):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            return HttpError(429, b"slow down", {"Retry-After": "0"})
+        return {"id": "i", "name": "ebook", "folder": {}}
+
+    graph_client, _auth = client(handler, sleep=sleeps.append, jitter=lambda: 1.0)
+    graph_client.get_item("d", "i")
+
+    assert sleeps == [1.0]
+
+
+def test_transient_server_errors_are_retried_for_a_safe_method():
+    sleeps = []
+    statuses = [503, 502]
+
+    def handler(_method, _url, _kwargs):
+        if statuses:
+            return HttpError(statuses.pop(0), b"try later")
+        return {"id": "i", "name": "ebook", "folder": {}}
+
+    graph_client, _auth = client(handler, sleep=sleeps.append, jitter=lambda: 1.0)
+    assert graph_client.get_item("d", "i").name == "ebook"
+    assert sleeps == [1.0, 2.0]
+
+
+def test_transient_server_errors_are_bounded():
+    sleeps = []
+
+    def handler(_method, _url, _kwargs):
+        return HttpError(504, b"gateway timeout")
+
+    graph_client, _auth = client(handler, sleep=sleeps.append, jitter=lambda: 1.0)
+    with pytest.raises(GraphError) as caught:
+        graph_client.get_item("d", "i")
+
+    assert caught.value.status == 504
+    assert sleeps == [1.0, 2.0]
+
+
+def test_a_transient_post_is_not_retried():
+    calls = []
+
+    def handler(_method, _url, _kwargs):
+        calls.append(1)
+        return HttpError(503, b"unavailable")
+
+    graph_client, _auth = client(handler, sleep=lambda _seconds: None)
+    with pytest.raises(GraphError) as caught:
+        graph_client.post("/me/drive", {})
+
+    assert caught.value.status == 503
+    assert calls == [1]
+
+
+def test_a_new_file_upload_is_not_retried_after_a_server_error(tmp_path):
+    path = tmp_path / "book.epub"
+    path.write_bytes(b"data")
+    transport = Transport(lambda *_args: HttpError(503, b"unavailable"))
+    graph_client = GraphClient(FakeAuth(), transport=transport, sleep=lambda _seconds: None)
+
+    with pytest.raises(GraphError) as caught:
+        graph_client.upload_file("d", "parent", "book.epub", str(path))
+
+    assert caught.value.status == 503
+    assert [call["method"] for call in transport.calls] == ["PUT"]
+
+
+def test_a_new_file_upload_is_not_retried_after_a_transport_failure(tmp_path):
+    path = tmp_path / "book.epub"
+    path.write_bytes(b"data")
+    transport = Transport(lambda *_args: HttpError(0, "connection reset"))
+    graph_client = GraphClient(FakeAuth(), transport=transport, sleep=lambda _seconds: None)
+
+    with pytest.raises(GraphError):
+        graph_client.upload_file("d", "parent", "book.epub", str(path))
+
+    assert len(transport.calls) == 1
+
+
+def test_a_guarded_item_replacement_is_retried(tmp_path):
+    path = tmp_path / "book.epub"
+    path.write_bytes(b"data")
+    state = {"calls": 0}
+
+    def handler(_method, _url, _kwargs):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            return HttpError(503, b"unavailable")
+        return {"id": "uploaded", "name": "book.epub", "file": {}}
+
+    transport = Transport(handler)
+    graph_client = GraphClient(
+        FakeAuth(), transport=transport, sleep=lambda _seconds: None, jitter=lambda: 1.0
+    )
+    item = graph_client.upload_file(
+        "d", "parent", "book.epub", str(path), item_id="old", if_match='"tag"'
+    )
+
+    assert item.id == "uploaded"
+    assert [call["method"] for call in transport.calls] == ["PUT", "PUT"]
+    assert transport.calls[0]["headers"]["If-Match"] == '"tag"'
+
+
+# -- upload-session chunk recovery -------------------------------------------
+
+
+def _chunked_upload(tmp_path, handler, monkeypatch, **kwargs):
+    path = tmp_path / "big.epub"
+    path.write_bytes(b"0123456789")
+    monkeypatch.setattr(graph, "SIMPLE_UPLOAD_LIMIT", 1)
+    monkeypatch.setattr(graph, "UPLOAD_CHUNK_SIZE", 4)
+    transport = Transport(handler)
+    graph_client = GraphClient(
+        FakeAuth(),
+        transport=transport,
+        sleep=kwargs.pop("sleep", (lambda _seconds: None)),
+        jitter=kwargs.pop("jitter", (lambda: 1.0)),
+    )
+    item = graph_client.upload_file("d", "parent", "big.epub", str(path), **kwargs)
+    ranges = [
+        call["headers"]["Content-Range"]
+        for call in transport.calls
+        if "Content-Range" in call.get("headers", {})
+    ]
+    return item, ranges, transport
+
+
+def test_a_failed_chunk_resends_the_same_range(tmp_path, monkeypatch):
+    state = {"puts": 0}
+
+    def handler(method, url, _kwargs):
+        if url.endswith("/createUploadSession"):
+            return {"uploadUrl": "https://upload.test/session"}
+        if url == "https://upload.test/session":
+            if method == "GET":
+                return {"nextExpectedRanges": ["0-"]}
+            state["puts"] += 1
+            if state["puts"] == 1:
+                raise HttpError(0, "connection reset")
+            return {"id": "uploaded", "name": "big.epub", "file": {}}
+        return {"value": []}
+
+    item, ranges, _transport = _chunked_upload(tmp_path, handler, monkeypatch)
+
+    assert item.id == "uploaded"
+    assert ranges[:2] == ["bytes 0-3/10", "bytes 0-3/10"]
+    assert ranges == [
+        "bytes 0-3/10",
+        "bytes 0-3/10",
+        "bytes 4-7/10",
+        "bytes 8-9/10",
+    ]
+
+
+def test_a_chunk_committed_with_a_lost_response_resumes_from_the_session(tmp_path, monkeypatch):
+    state = {"puts": 0}
+
+    def handler(method, url, _kwargs):
+        if url.endswith("/createUploadSession"):
+            return {"uploadUrl": "https://upload.test/session"}
+        if url == "https://upload.test/session":
+            if method == "GET":
+                return {"nextExpectedRanges": ["4-"]}
+            state["puts"] += 1
+            if state["puts"] == 1:
+                raise HttpError(0, "response lost")
+            return {"id": "uploaded", "name": "big.epub", "file": {}}
+        return {"value": []}
+
+    item, ranges, _transport = _chunked_upload(tmp_path, handler, monkeypatch)
+
+    assert item.id == "uploaded"
+    # The committed 0-3 chunk is not sent a second time.
+    assert ranges == ["bytes 0-3/10", "bytes 4-7/10", "bytes 8-9/10"]
+
+
+def test_a_range_mismatch_resumes_from_the_error_body(tmp_path, monkeypatch):
+    state = {"puts": 0}
+
+    def handler(method, url, _kwargs):
+        if url.endswith("/createUploadSession"):
+            return {"uploadUrl": "https://upload.test/session"}
+        if url == "https://upload.test/session":
+            if method == "GET":
+                return {"nextExpectedRanges": ["0-"]}
+            state["puts"] += 1
+            if state["puts"] == 1:
+                raise HttpError(416, b'{"nextExpectedRanges": ["4-"]}')
+            return {"id": "uploaded", "name": "big.epub", "file": {}}
+        return {"value": []}
+
+    item, ranges, _transport = _chunked_upload(tmp_path, handler, monkeypatch)
+
+    assert item.id == "uploaded"
+    assert ranges == ["bytes 0-3/10", "bytes 4-7/10", "bytes 8-9/10"]
+
+
+def test_chunk_retries_are_bounded(tmp_path, monkeypatch):
+    puts = []
+
+    def handler(method, url, _kwargs):
+        if url.endswith("/createUploadSession"):
+            return {"uploadUrl": "https://upload.test/session"}
+        if url == "https://upload.test/session":
+            if method == "GET":
+                raise HttpError(404, b"session gone")
+            puts.append(1)
+            raise HttpError(0, "connection reset")
+        return {"value": []}
+
+    sleeps = []
+    with pytest.raises(GraphError) as caught:
+        _chunked_upload(tmp_path, handler, monkeypatch, sleep=sleeps.append)
+
+    assert caught.value.status == 0
+    assert len(puts) == graph.CHUNK_RETRIES
+    assert sleeps == [1.0, 2.0]
+
+
+# -- If-Match ----------------------------------------------------------------
+
+
+def test_if_match_is_sent_when_replacing_a_known_item(tmp_path):
+    path = tmp_path / "book.epub"
+    path.write_bytes(b"data")
+    transport = Transport(lambda *_args: {"id": "uploaded", "name": "book.epub", "file": {}})
+    graph_client = GraphClient(FakeAuth(), transport=transport)
+
+    graph_client.upload_file("d", "parent", "book.epub", str(path), item_id="old", if_match='"tag"')
+
+    assert transport.calls[0]["headers"]["If-Match"] == '"tag"'
+
+
+def test_if_match_is_not_sent_for_a_new_file(tmp_path):
+    path = tmp_path / "book.epub"
+    path.write_bytes(b"data")
+    transport = Transport(lambda *_args: {"id": "uploaded", "name": "book.epub", "file": {}})
+    graph_client = GraphClient(FakeAuth(), transport=transport)
+
+    graph_client.upload_file("d", "parent", "book.epub", str(path), if_match='"tag"')
+
+    assert "If-Match" not in transport.calls[0]["headers"]
+
+
+def test_create_upload_session_carries_if_match_for_an_existing_item():
+    transport = Transport(lambda *_args: {"uploadUrl": "https://upload.test"})
+    graph_client = GraphClient(FakeAuth(), transport=transport)
+
+    graph_client.create_upload_session("d", "parent", "book.epub", item_id="old", if_match='"tag"')
+    graph_client.create_upload_session("d", "parent", "book.epub", if_match='"tag"')
+
+    assert transport.calls[0]["headers"]["If-Match"] == '"tag"'
+    assert "If-Match" not in transport.calls[1]["headers"]
+
+
+def test_chunked_existing_upload_guards_the_session(tmp_path, monkeypatch):
+    def handler(method, url, _kwargs):
+        if url.endswith("/createUploadSession"):
+            return {"uploadUrl": "https://upload.test/session"}
+        if url == "https://upload.test/session":
+            return {"id": "uploaded", "name": "big.epub", "file": {}}
+        return {"value": []}
+
+    item, _ranges, transport = _chunked_upload(
+        tmp_path,
+        handler,
+        monkeypatch,
+        item_id="old",
+        if_match='"tag"',
+    )
+
+    assert item.id == "uploaded"
+    session_call = transport.calls[0]
+    assert session_call["url"].endswith("/items/old/createUploadSession")
+    assert session_call["headers"]["If-Match"] == '"tag"'
+
+
+# -- streamed downloads ------------------------------------------------------
+
+
+def test_download_writes_the_part_file_and_reports_cumulative_progress(tmp_path):
+    dest = tmp_path / "book.epub"
+    seen = []
+
+    def downloader(_url, path, *, on_progress=None, **_kwargs):
+        assert path.endswith(".part")
+        on_progress(4)
+        on_progress(9)
+        with open(path, "wb") as handle:
+            handle.write(b"book-data")
+
+    graph_client = GraphClient(FakeAuth(), downloader=downloader)
+    graph_client.download("d", "i", str(dest), on_progress=seen.append, expected_size=9)
+
+    assert seen == [4, 9]
+    assert dest.read_bytes() == b"book-data"
+    assert not (tmp_path / "book.epub.part").exists()
+
+
+def test_download_progress_never_double_counts_after_a_retry(tmp_path):
+    dest = tmp_path / "book.epub"
+    seen = []
+    state = {"calls": 0}
+
+    def downloader(_url, path, *, on_progress=None, **_kwargs):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            on_progress(5)
+            raise HttpError(0, "stream stalled")
+        on_progress(3)
+        on_progress(10)
+        with open(path, "wb") as handle:
+            handle.write(b"0123456789")
+
+    graph_client = GraphClient(FakeAuth(), downloader=downloader, sleep=lambda _seconds: None)
+    graph_client.download("d", "i", str(dest), on_progress=seen.append, expected_size=10)
+
+    # The restarted attempt reports a lower number first; the caller sees only
+    # the high-water mark, so a byte meter cannot count those bytes twice.
+    assert seen == [5, 10]
+    assert dest.read_bytes() == b"0123456789"
+
+
+def test_a_size_mismatch_is_retried_and_then_cleans_up(tmp_path):
+    dest = tmp_path / "book.epub"
+    calls = []
+
+    def downloader(_url, path, **_kwargs):
+        calls.append(1)
+        with open(path, "wb") as handle:
+            handle.write(b"short")
+
+    graph_client = GraphClient(
+        FakeAuth(),
+        downloader=downloader,
+        sleep=lambda _seconds: None,
+        jitter=lambda: 1.0,
+    )
+    with pytest.raises(GraphError) as caught:
+        graph_client.download("d", "i", str(dest), expected_size=10)
+
+    assert caught.value.status == 0
+    assert len(calls) == graph.TRANSPORT_RETRIES
+    assert not dest.exists()
+    assert not (tmp_path / "book.epub.part").exists()
+
+
+def test_download_retries_a_429_with_retry_after(tmp_path):
+    sleeps = []
+    state = {"calls": 0}
+
+    def downloader(_url, path, **_kwargs):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            raise HttpError(429, b"slow down", {"Retry-After": "4"})
+        with open(path, "wb") as handle:
+            handle.write(b"book")
+
+    graph_client = GraphClient(
+        FakeAuth(),
+        downloader=downloader,
+        sleep=sleeps.append,
+        jitter=lambda: 1.0,
+    )
+    graph_client.download("d", "i", str(tmp_path / "book.epub"))
+
+    assert state["calls"] == 2
+    assert sleeps == [4.0]
+
+
+# -- helpers and edge branches ----------------------------------------------
+
+
+def test_retry_after_accepts_an_http_date():
+    import email.utils
+    from datetime import UTC, datetime, timedelta
+
+    when = datetime.now(UTC) + timedelta(seconds=60)
+    exc = HttpError(429, b"", {"Retry-After": email.utils.format_datetime(when)})
+    delay = graph._retry_after(exc)
+    assert delay is not None
+    assert 55 <= delay <= 61
+
+    # A date without a timezone is interpreted as UTC, not dropped.
+    naive = email.utils.format_datetime(when.replace(tzinfo=None))
+    delay = graph._retry_after(HttpError(429, b"", {"Retry-After": naive}))
+    assert delay is not None
+    assert 55 <= delay <= 61
+
+
+def test_retry_after_ignores_empty_or_unparseable_values():
+    assert graph._retry_after(HttpError(429, b"", {"Retry-After": "  "})) is None
+    assert graph._retry_after(HttpError(429, b"", {"Retry-After": "later"})) is None
+    assert graph._retry_after(HttpError(429, b"")) is None
+
+
+def test_next_range_start_ignores_garbage():
+    assert graph._next_range_start({"nextExpectedRanges": []}) is None
+    assert graph._next_range_start({"nextExpectedRanges": ["oops"]}) is None
+
+
+def test_list_children_of_the_drive_root_uses_the_root_endpoint():
+    transport = Transport(lambda *_args: {"value": []})
+    graph_client = GraphClient(FakeAuth(), transport=transport)
+
+    graph_client.list_children("d", None)
+
+    assert transport.calls[0]["url"].endswith("/drives/d/root/children")
+
+
+def test_a_successful_chunk_may_advance_the_offset(tmp_path, monkeypatch):
+    state = {"puts": 0}
+
+    def handler(method, url, _kwargs):
+        if url.endswith("/createUploadSession"):
+            return {"uploadUrl": "https://upload.test/session"}
+        if url == "https://upload.test/session":
+            state["puts"] += 1
+            if state["puts"] == 1:
+                return {"nextExpectedRanges": ["6-"]}
+            return {"id": "uploaded", "name": "big.epub", "file": {}}
+        return {"value": []}
+
+    item, ranges, _transport = _chunked_upload(tmp_path, handler, monkeypatch)
+
+    assert item.id == "uploaded"
+    assert ranges == ["bytes 0-3/10", "bytes 6-9/10"]
+
+
+def test_a_finished_upload_that_cannot_be_located_raises(tmp_path, monkeypatch):
+    def handler(method, url, _kwargs):
+        if url.endswith("/createUploadSession"):
+            return {"uploadUrl": "https://upload.test/session"}
+        if url == "https://upload.test/session":
+            return {"nextExpectedRanges": []}
+        return {"value": []}
+
+    with pytest.raises(GraphError, match="could not be located"):
+        _chunked_upload(tmp_path, handler, monkeypatch)
+
+
+def test_child_iteration_fetches_graph_pages_lazily():
+    def handler(method, url, _kwargs):
+        if url == "https://next.test/page2":
+            return {"value": [{"id": "b", "name": "b.epub"}]}
+        return {
+            "value": [{"id": "a", "name": "a.epub"}],
+            "@odata.nextLink": "https://next.test/page2",
+        }
+
+    graph_client, _auth = client(handler)
+    transport = graph_client._transport
+    pages = []
+    children = graph_client.iter_children("d", "folder", on_page=pages.append)
+
+    assert transport.calls == []
+    assert next(children).id == "a"
+    assert len(transport.calls) == 1
+    assert next(children).id == "b"
+    assert len(transport.calls) == 2
+    with pytest.raises(StopIteration):
+        next(children)
+    assert [[item.id for item in page] for page in pages] == [["a"], ["b"]]

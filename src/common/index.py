@@ -48,6 +48,7 @@ class BookIndex:
     version: int = INDEX_VERSION
     generated: str = ""
     library: str = ""
+    folder_id: str = ""
     books: list[IndexEntry] = field(default_factory=list)
 
     @classmethod
@@ -86,6 +87,7 @@ class BookIndex:
             version=_as_int(data.get("version"), INDEX_VERSION),
             generated=str(data.get("generated") or ""),
             library=str(data.get("library") or ""),
+            folder_id=str(data.get("folder_id") or ""),
             books=entries,
         )
 
@@ -95,6 +97,7 @@ class BookIndex:
             "version": self.version,
             "generated": self.generated,
             "library": self.library,
+            "folder_id": self.folder_id,
             "books": [
                 {
                     "book_id": entry.book_id,
@@ -109,6 +112,12 @@ class BookIndex:
             ],
         }
         return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+
+    def belongs_to(self, library_id: str, folder_id: str) -> bool:
+        """Whether this scoped index may be trusted for the current profile."""
+        if not library_id:
+            return True
+        return self.library == library_id and self.folder_id == str(folder_id or "")
 
     def item_links(self) -> dict[tuple[str, str], int]:
         """``(drive_id, item_id) -> book_id`` for every indexed file."""
@@ -136,6 +145,7 @@ def build_index(
     *,
     generated: str = "",
     library: str = "",
+    folder_id: str = "",
 ) -> BookIndex:
     """Build an index from ``book_id -> remote item`` pairs."""
     entries = [
@@ -151,4 +161,4 @@ def build_index(
         for book_id, remote in sorted(book_remotes.items())
         if remote.id and remote.name
     ]
-    return BookIndex(generated=generated, library=library, books=entries)
+    return BookIndex(generated=generated, library=library, folder_id=folder_id, books=entries)

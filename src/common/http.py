@@ -13,8 +13,9 @@ the redirect handler below puts the bearer token back for the Microsoft hosts in
 
 from __future__ import annotations
 
+import inspect
 import json
-import shutil
+import os
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -22,6 +23,15 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 DEFAULT_TIMEOUT = 30
+
+#: Suffix of the temporary file a streamed download writes before it is renamed
+#: into place. A failed download then never leaves a half-written book that a
+#: later pass would import as if it were complete.
+PART_SUFFIX = ".part"
+
+#: Size of one read while streaming a download. Big enough to keep the overhead
+#: low, small enough that on_progress moves during a large book.
+DOWNLOAD_CHUNK_SIZE = 64 * 1024
 
 #: Hosts (and subdomains) a redirect may carry the bearer token to.
 REDIRECT_TRUSTED_SUFFIXES = (
@@ -141,17 +151,52 @@ def urllib_download(
     *,
     headers: dict | None = None,
     timeout: int = 120,
+    on_progress: Callable[[int], None] | None = None,
+    expected_size: int | None = None,
+    chunk_size: int = DOWNLOAD_CHUNK_SIZE,
 ) -> None:
-    """Stream ``url`` into ``dest_path`` without buffering the whole file."""
+    """Stream ``url`` into ``dest_path`` without buffering the whole file.
+
+    ``on_progress`` receives the number of bytes written so far (cumulative), so
+    a large download can report while it is still running. ``expected_size``, when
+    given, is checked once the stream ends; a truncated stream is reported as a
+    transport error so the caller's retry policy can try again.
+    """
     request = urllib.request.Request(url, headers=headers or {}, method="GET")
+    step = max(1, int(chunk_size))
+    written = 0
     try:
         with _open(request, timeout) as response:
             with open(dest_path, "wb") as handle:
-                shutil.copyfileobj(response, handle)
+                while True:
+                    chunk = response.read(step)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    written += len(chunk)
+                    if on_progress is not None:
+                        on_progress(written)
     except urllib.error.HTTPError as exc:
         raise HttpError(exc.code, exc.read(), dict(exc.headers or {})) from exc
     except OSError as exc:  # pragma: no cover - network failure
         raise HttpError(0, str(exc) or type(exc).__name__) from exc
+    verify_size(dest_path, expected_size)
+
+
+def verify_size(path: str, expected_size: int | None) -> None:
+    """Raise a retryable :class:`HttpError` when ``path`` is not the known size."""
+    if expected_size is None:
+        return
+    expected = max(0, int(expected_size))
+    try:
+        actual = os.path.getsize(path)
+    except OSError as exc:
+        raise HttpError(0, f"download produced no file: {exc}") from exc
+    if actual != expected:
+        raise HttpError(
+            0,
+            f"incomplete download: expected {expected} bytes, received {actual}",
+        )
 
 
 def request_json(
@@ -195,6 +240,61 @@ def download_file(
     headers: dict | None = None,
     timeout: int = 120,
     downloader: Downloader | None = None,
+    on_progress: Callable[[int], None] | None = None,
+    expected_size: int | None = None,
 ) -> None:
-    """Download ``url`` to ``dest_path`` using an injectable downloader."""
-    (downloader or urllib_download)(url, dest_path, headers=headers, timeout=timeout)
+    """Download ``url`` to ``dest_path`` atomically through a ``.part`` file.
+
+    The payload is streamed into ``dest_path + ".part"`` and only renamed when the
+    transfer finished and matches ``expected_size`` (when supplied). A failed
+    attempt therefore never leaves a short file at ``dest_path``, and its partial
+    file is removed before the error is re-raised.
+
+    ``on_progress`` is forwarded to downloaders that accept it, which is what
+    makes :func:`urllib_download` report while the file streams. A legacy
+    downloader with a fixed signature still works: it is called without the
+    keyword and the callback receives the final size once the file is in place.
+    """
+    part_path = f"{dest_path}{PART_SUFFIX}"
+    target = downloader or urllib_download
+    supports_progress = _accepts_progress(target)
+    finished = False
+    try:
+        kwargs = {"headers": headers, "timeout": timeout}
+        if supports_progress:
+            kwargs["on_progress"] = on_progress
+        target(url, part_path, **kwargs)
+        verify_size(part_path, expected_size)
+        if on_progress is not None and not supports_progress:
+            on_progress(os.path.getsize(part_path))
+        try:
+            os.replace(part_path, dest_path)
+        except OSError as exc:
+            raise HttpError(0, f"download could not be finalised: {exc}") from exc
+        finished = True
+    finally:
+        if not finished:
+            _remove_partial(part_path)
+
+
+def _accepts_progress(downloader: Callable[..., None]) -> bool:
+    """True when ``downloader`` can take the optional ``on_progress`` keyword."""
+    try:
+        parameters = inspect.signature(downloader).parameters
+    except (TypeError, ValueError):  # pragma: no cover - exotic callables
+        return False
+    if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
+        return True
+    parameter = parameters.get("on_progress")
+    return parameter is not None and parameter.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
+def _remove_partial(path: str) -> None:
+    """Delete a partial download, ignoring a file that never appeared."""
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass

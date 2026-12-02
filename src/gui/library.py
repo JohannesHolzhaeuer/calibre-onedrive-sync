@@ -8,9 +8,55 @@ from __future__ import annotations
 
 import os
 
+from ..common.i18n import _
 from ..common.log import get_logger
 
 log = get_logger("onedrive_sync.library")
+
+
+def library_identity(gui) -> str:
+    """Return a stable identity for the currently open calibre library.
+
+    calibre book ids are local to a library. Prefer the database UUID and use
+    the canonical library path only on versions that do not expose one. The
+    returned value selects local settings/state. Only a SHA-256 fingerprint of
+    it is written into the OneDrive recovery index, never the raw path/UUID.
+    """
+    db = getattr(gui, "current_db", None)
+    api = getattr(db, "new_api", None)
+    for obj in (api, db):
+        for name in ("library_id", "library_uuid", "uuid"):
+            try:
+                value = getattr(obj, name, None)
+                value = value() if callable(value) else value
+            except Exception:  # noqa: BLE001 - optional calibre API
+                continue
+            if value:
+                return f"uuid:{value}"
+    for obj in (api, db):
+        for name in ("library_path", "path"):
+            try:
+                value = getattr(obj, name, None)
+                value = value() if callable(value) else value
+            except Exception:  # noqa: BLE001 - optional calibre API
+                continue
+            if value:
+                path = os.path.normcase(os.path.realpath(str(value)))
+                return f"path:{path}"
+    return ""
+
+
+def library_display_name(gui) -> str:
+    """Human-readable active library path/name for status displays."""
+    db = getattr(gui, "current_db", None)
+    for obj in (getattr(db, "new_api", None), db):
+        try:
+            path = getattr(obj, "library_path", "") or getattr(obj, "path", "")
+        except Exception:  # noqa: BLE001 - display is cosmetic
+            continue
+        if path:
+            return str(path)
+    return _("Calibre library")
 
 
 class CalibreLibrary:
@@ -31,6 +77,22 @@ class CalibreLibrary:
         if isinstance(value, str):
             return value
         return " & ".join(str(author) for author in value)
+
+    def update_format(self, book_id: int, path: str, fmt: str) -> int | None:
+        """Replace a format through this library's captured database API."""
+        fmt = str(fmt or os.path.splitext(path)[1]).lstrip(".").upper()
+        if not fmt:
+            return None
+        with open(path, "rb") as stream:
+            try:
+                self.api.add_format(int(book_id), fmt, stream, replace=True)
+            except TypeError:
+                legacy = getattr(self.gui.current_db, "add_format", None)
+                if not callable(legacy):
+                    raise
+                stream.seek(0)
+                legacy(int(book_id), fmt, stream, replace=True)
+        return int(book_id)
 
     def formats(self, book_id: int) -> list[str]:
         value = self._field("formats", book_id, [])
@@ -139,6 +201,11 @@ def add_book_to_library(gui, path: str) -> int | None:
     ids = [int(book_id) for book_id in ids or []]
     _refresh_library_view(gui, ids)
     return ids[0] if ids else None
+
+
+def update_book_format(gui, book_id: int, path: str, fmt: str) -> int | None:
+    """Replace one existing calibre format through calibre's GUI-thread API."""
+    return CalibreLibrary(gui).update_format(book_id, path, fmt)
 
 
 def read_metadata(path: str, fmt: str) -> tuple[str, str] | None:

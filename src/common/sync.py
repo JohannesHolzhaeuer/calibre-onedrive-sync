@@ -24,6 +24,7 @@ easy to test.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import tempfile
@@ -59,6 +60,10 @@ _INVALID_FILENAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 #: Minimum seconds between two live plan updates while reading remote metadata.
 #: Rebuilding the plan is quadratic, so updates are throttled on large libraries.
 PLAN_UPDATE_INTERVAL = 0.5
+#: Small passes retain their book-by-book resumable index. Above this size a
+#: few hundred/thousand full-index rewrites would dwarf the book transfers.
+INDEX_DEBOUNCE_AFTER = 50
+INDEX_BATCH_SIZE = 25
 
 #: Progress fractions used by :meth:`SyncEngine.scan` for the review window.
 SCAN_LISTING_START = 0.05
@@ -100,6 +105,7 @@ class UploadJob:
     name: str
     parent_id: str
     item_id: str = ""
+    if_match: str = ""
     reported: int = 0
     seconds: float = 0.0
 
@@ -107,6 +113,10 @@ class UploadJob:
 def _import_unavailable(_path: str) -> int | None:
     """The adder of a pass that can never import a book (e.g. an upload pass)."""
     raise SyncError("This OneDrive pass does not import books.")
+
+
+def _update_unavailable(_book_id: int, _path: str, _fmt: str) -> int | None:
+    raise SyncError("This OneDrive pass cannot replace calibre formats.")
 
 
 def sanitize_filename(text: str, *, limit: int = 120) -> str:
@@ -152,6 +162,7 @@ class SyncEngine:
         settings: Settings,
         *,
         add_book: Callable[[str], int | None] | None = None,
+        update_book: Callable[[int, str, str], int | None] | None = None,
         link_book: Callable[[BookLink], None] | None = None,
         metadata_reader: Callable[[str, str], tuple[str, str] | None] | None = None,
         on_progress: Callable[[float, str], None] | None = None,
@@ -159,18 +170,26 @@ class SyncEngine:
         should_abort: Callable[[], bool] | None = None,
         temp_root: str | None = None,
         clock: Callable[[], float] = monotonic,
+        library_id: str = "",
     ) -> None:
         self.graph = graph
         self.state = state
         self.library = library
         self.settings = settings
         self.add_book = add_book or _import_unavailable
+        self.update_book = update_book or _update_unavailable
         self.link_book = link_book
         self.metadata_reader = metadata_reader
         self.on_progress = on_progress
         self.on_plan = on_plan
         self.should_abort = should_abort
         self.temp_root = temp_root
+        self.library_id = str(library_id or "")
+        self.index_library_id = (
+            hashlib.sha256(self.library_id.encode("utf-8")).hexdigest()[:24]
+            if self.library_id
+            else ""
+        )
         #: Injected in tests so the transfer meter never has to wait for time.
         self.clock = clock
         self._export_folder: RemoteItem | None = None
@@ -181,6 +200,8 @@ class SyncEngine:
         #: Books to pass before retrying a failed index write (1, 2, 4, …).
         self._index_skip = 0
         self._index_backoff = 1
+        self._index_changes = 0
+        self._index_change_total = 0
         #: Links the last scan found to point at deleted files (GUI clears them).
         self.stale_links: list[BookLink] = []
 
@@ -253,6 +274,7 @@ class SyncEngine:
             links=links,
             preference=preference,
             index=index,
+            exports=self._export_baselines(),
         )
         self._notify_plan(plan, "onedrive")
 
@@ -293,6 +315,7 @@ class SyncEngine:
             links=links,
             preference=self.settings.export_format,
             index=index,
+            exports=self._export_baselines(),
         )
 
         # Matches are remembered right away so the index covers them too.
@@ -300,10 +323,58 @@ class SyncEngine:
             if entry.status == "matched" and entry.local is not None and entry.remote is not None:
                 self._persist_link(entry.local.book_id, entry.remote)
 
-        uploads = [entry for entry in plan.entries if entry.status == "upload"]
+        uploads = [entry for entry in plan.entries if entry.status in {"upload", "upload_update"}]
         meter = TransferMeter(self._upload_bytes(uploads), self.clock)
         self._upload_entries(uploads, result, meter, plan=plan)
-        self._flush_index(result)
+        self._flush_index(result, force=True)
+        self._report(1.0, result.summary())
+        return result
+
+    def rebuild_index(self) -> SyncResult:
+        """Match and link existing files, then write the index without uploads.
+
+        This is the non-destructive recovery path for a folder that pre-dates the
+        plugin or whose JSON index was damaged. No remote book is transferred or
+        deleted; only links and ``calibre-onedrive-index.json`` are written.
+        """
+        result = SyncResult()
+        if self._aborted():
+            result.cancelled = True
+            result.errors.append(_("Sync cancelled."))
+            return result
+        self._report(0.02, _("Listing files in OneDrive…"))
+        remote_items = self._list_folder()
+        if self._aborted():
+            result.cancelled = True
+            result.errors.append(_("Sync cancelled."))
+            return result
+        _index_item, index = self._load_index(remote_items)
+        links = {(link.drive_id, link.item_id): link.book_id for link in self.state.all_links()}
+        plan = build_reconcile_plan(
+            self._local_books(),
+            remote_items,
+            links=links,
+            preference=self.settings.export_format,
+            index=index,
+            exports=self._export_baselines(),
+        )
+        matched = 0
+        for entry in plan.entries:
+            if entry.local is None or entry.remote is None:
+                continue
+            if entry.status in {
+                "matched",
+                "upload_update",
+                "remote_changed",
+                "conflict",
+            }:
+                self._persist_link(entry.local.book_id, entry.remote)
+                matched += 1
+        result.skipped = len(plan.entries) - matched
+        result.indexed = matched
+        if matched or self.state.all_links():
+            self._index_dirty = True
+        self._flush_index(result, force=True)
         self._report(1.0, result.summary())
         return result
 
@@ -333,7 +404,7 @@ class SyncEngine:
 
         meter = TransferMeter(self._upload_bytes(entries), self.clock)
         self._upload_entries(entries, result, meter)
-        self._flush_index(result)
+        self._flush_index(result, force=True)
         self._report(1.0, result.summary())
         return result
 
@@ -380,7 +451,7 @@ class SyncEngine:
             for position, entry in enumerate(plan.entries):
                 if self._aborted():
                     self._publish_rows(plan, changed)
-                    self._flush_index()
+                    self._flush_index(force=True)
                     result.cancelled = True
                     result.errors.append("Sync cancelled.")
                     break
@@ -394,9 +465,18 @@ class SyncEngine:
                 )
                 size = int(entry.remote.size or 0) if entry.remote else 0
                 started = self.clock()
+                received = 0
+
+                def report_downloaded(done: int) -> None:
+                    nonlocal received
+                    meter.add(done - received)
+                    received = done
+
                 try:
-                    final = self._apply_download(entry, temp_dir, position, result)
-                    meter.add(size)
+                    final = self._apply_download(
+                        entry, temp_dir, position, result, on_progress=report_downloaded
+                    )
+                    meter.add(max(0, size - received))
                     changed.append(
                         replace(
                             entry,
@@ -408,11 +488,12 @@ class SyncEngine:
                 except Exception as exc:  # noqa: BLE001 - isolate per file
                     result.failed += 1
                     result.errors.append(f"{entry.display()}: {exc}")
+                    result.failed_keys.append(entry.key)
                     log.warning("Could not import %s", entry.display(), exc_info=True)
                 self._publish_rows(plan, changed)
                 self._flush_index(None, 0.05 + 0.9 * self._part(meter, position / total))
 
-        self._flush_index()
+        self._flush_index(force=True)
         self._report(1.0, result.summary())
         return result
 
@@ -424,6 +505,8 @@ class SyncEngine:
         #: next pass must create a new one instead of replacing a dead item.
         self._index_item = None
         self._index_dirty = False
+        self._index_changes = 0
+        self._index_change_total = 0
         if self._aborted():
             result.cancelled = True
             result.errors.append("Sync cancelled.")
@@ -449,6 +532,7 @@ class SyncEngine:
             except Exception as exc:  # noqa: BLE001 - isolate per item
                 result.failed += 1
                 result.errors.append(f"{child.name}: {exc}")
+                result.failed_keys.append(f"remote:{child.drive_id or drive_id}:{child.id}")
                 log.warning("Could not delete %s", child.name, exc_info=True)
 
         if not result.cancelled and not result.failed:
@@ -468,19 +552,21 @@ class SyncEngine:
                 self._persist_link(entry.local.book_id, entry.remote)
 
         selected = [entry for entry in entries if entry.selectable]
-        if any(entry.status == "upload" for entry in selected):
+        if any(entry.status in {"upload", "upload_update"} for entry in selected):
             try:
                 self._ensure_export_folder()
             except Exception as exc:  # noqa: BLE001 - uploads fail individually below
                 result.failed += 1
                 result.errors.append(f"OneDrive folder: {exc}")
-                selected = [entry for entry in selected if entry.status != "upload"]
+                selected = [
+                    entry for entry in selected if entry.status not in {"upload", "upload_update"}
+                ]
 
         total = max(1, len(selected))
         meter = TransferMeter(self._transfer_bytes(selected), self.clock)
         # Uploads first: they run concurrently and share the meter, so the
         # remaining rows know how many bytes the pass already moved.
-        uploads = [entry for entry in selected if entry.status == "upload"]
+        uploads = [entry for entry in selected if entry.status in {"upload", "upload_update"}]
         #: Rows this pass is done with, swapped into the plan as they finish.
         changed: list[ReconcileEntry] = []
 
@@ -488,12 +574,12 @@ class SyncEngine:
             self._publish_rows(plan, changed)
 
         self._upload_entries(uploads, result, meter, count_index_failure=False, plan=plan)
-        rows = [entry for entry in selected if entry.status != "upload"]
+        rows = [entry for entry in selected if entry.status not in {"upload", "upload_update"}]
         with tempfile.TemporaryDirectory(prefix="onedrive-sync-", dir=self.temp_root) as temp_dir:
             for index, entry in enumerate(rows):
                 if self._aborted():
                     publish()
-                    self._flush_index()
+                    self._flush_index(force=True)
                     result.cancelled = True
                     result.errors.append("Sync cancelled.")
                     break
@@ -507,10 +593,19 @@ class SyncEngine:
                 )
                 started = self.clock()
                 size = int(entry.remote.size or 0) if entry.remote else 0
+                received = 0
+
+                def report_downloaded(done: int) -> None:
+                    nonlocal received
+                    meter.add(done - received)
+                    received = done
+
                 try:
                     if entry.status == "download":
-                        final = self._apply_download(entry, temp_dir, index, result)
-                        meter.add(size)
+                        final = self._apply_download(
+                            entry, temp_dir, index, result, on_progress=report_downloaded
+                        )
+                        meter.add(max(0, size - received))
                         changed.append(
                             replace(
                                 entry,
@@ -520,12 +615,29 @@ class SyncEngine:
                                 transfer=format_transfer(size, self.clock() - started),
                             )
                         )
+                    elif entry.status == "remote_changed":
+                        final = self._apply_remote_update(
+                            entry, temp_dir, index, result, on_progress=report_downloaded
+                        )
+                        meter.add(max(0, size - received))
+                        changed.append(
+                            replace(
+                                entry,
+                                status="matched",
+                                remote=final,
+                                note=_("Updated from OneDrive"),
+                                transfer=format_transfer(size, self.clock() - started),
+                            )
+                        )
+                    elif entry.status == "conflict":
+                        raise SyncError("Choose the calibre or OneDrive version before applying.")
                     elif entry.status == "duplicate":
                         self._apply_delete(entry, result)
                         changed.append(replace(entry, status="deleted", transfer=""))
                 except Exception as exc:  # noqa: BLE001 - isolate per row
                     result.failed += 1
                     result.errors.append(f"{entry.display()}: {exc}")
+                    result.failed_keys.append(entry.key)
                     log.warning("Review action failed for %s", entry.key, exc_info=True)
                 # The list is told about this row before the next one starts.
                 publish()
@@ -533,16 +645,28 @@ class SyncEngine:
                 # row by row; a closed window then leaves a folder that
                 # describes itself.
                 self._flush_index()
-        self._flush_index()
+        self._flush_index(force=True)
         self._report(1.0, result.summary())
         return result
 
-    def _download(self, item: RemoteItem, temp_dir: str, *, prefix: str = "") -> str:
+    def _download(
+        self,
+        item: RemoteItem,
+        temp_dir: str,
+        *,
+        prefix: str = "",
+        on_progress: Callable[[int], None] | None = None,
+    ) -> str:
         name = sanitize_filename(os.path.basename(item.name))
         if not name:
             name = f"book-{item.id}.{item.extension or 'bin'}"
         dest = os.path.join(temp_dir, f"{prefix}{name}")
-        self.graph.download(item.drive_id or self.settings.drive_id, item.id, dest)
+        options = {}
+        if int(item.size or 0) > 0:
+            options["expected_size"] = int(item.size)
+        if on_progress is not None:
+            options["on_progress"] = on_progress
+        self.graph.download(item.drive_id or self.settings.drive_id, item.id, dest, **options)
         if not os.path.isfile(dest):
             raise SyncError(f"Download produced no file for {item.name}.")
         return dest
@@ -572,6 +696,17 @@ class SyncEngine:
         return ReconcileEntry(key=f"local:{book_id}", status="upload", local=book)
 
     # -- review helpers -----------------------------------------------------
+
+    def _export_baselines(self) -> dict[tuple[int, str], ExportRecord]:
+        """Last-upload fingerprints, scoped to the currently selected drive."""
+        getter = getattr(self.state, "all_exports", None)
+        if not callable(getter):
+            return {}
+        return {
+            (record.book_id, record.fmt): record
+            for record in getter()
+            if record.drive_id == self.settings.drive_id
+        }
 
     def _local_books(self) -> list[LocalBook]:
         return [self._local_book(int(book_id)) for book_id in self.library.all_books()]
@@ -607,6 +742,7 @@ class SyncEngine:
             identifiers=identifiers,
             size=size,
             mtime=mtime,
+            format=fmt or "",
         )
 
     def _probe_remote_metadata(
@@ -625,7 +761,11 @@ class SyncEngine:
         metadata becomes available. A cancel stops queueing new probes and lets
         the ones already on the wire finish.
         """
-        if self.metadata_reader is None or not plan.local_books:
+        if (
+            self.metadata_reader is None
+            or not plan.local_books
+            or not getattr(self.settings, "remote_metadata_scan", True)
+        ):
             return plan
         candidates = [
             entry.remote
@@ -770,6 +910,7 @@ class SyncEngine:
             preference=self.settings.export_format,
             metadata=metadata,
             index=plan.index,
+            exports=plan.exports,
         )
         return self._annotate_rename_previews(rebuilt)
 
@@ -801,12 +942,30 @@ class SyncEngine:
             changed = True
         return plan if not changed else replace(plan, entries=entries)
 
+    def _persist_upload(self, record: ExportRecord, remote: RemoteItem) -> None:
+        """Commit export and link baselines together, then update calibre."""
+        link = BookLink.from_remote(record.book_id, remote)
+        transaction = getattr(self.state, "transaction", None)
+        if callable(transaction):
+            with transaction():
+                self.state.mark_exported(record)
+                self.state.link_book(link)
+        else:  # Small protocol-compatible stand-ins need no transaction support.
+            self.state.mark_exported(record)
+            self.state.link_book(link)
+        self._notify_link(link)
+        self._index_dirty = True
+        self._index_changes += 1
+        self._index_change_total += 1
+
     def _persist_link(self, book_id: int, remote: RemoteItem) -> None:
         link = BookLink.from_remote(book_id, remote)
         self.state.link_book(link)
         self._notify_link(link)
         #: A new link is new information for the folder's index file.
         self._index_dirty = True
+        self._index_changes += 1
+        self._index_change_total += 1
 
     def _notify_link(self, link: BookLink) -> None:
         if self.link_book is None:
@@ -825,6 +984,21 @@ class SyncEngine:
         files it found while a large folder is still being listed.
         """
         seen: list[RemoteItem] = []
+        stream = getattr(self.graph, "iter_children", None)
+        if callable(stream):
+
+            def report_stream(page: list[RemoteItem]) -> None:
+                if on_page is not None:
+                    on_page([item for item in page if not item.deleted])
+
+            for item in stream(
+                self.settings.drive_id,
+                self.settings.folder_id,
+                on_page=report_stream,
+            ):
+                if not item.deleted:
+                    seen.append(item)
+            return seen
 
         def report(page: list[RemoteItem]) -> None:
             alive = [item for item in page if not item.deleted]
@@ -867,11 +1041,11 @@ class SyncEngine:
 
     def _transfer_bytes(self, entries: list[ReconcileEntry]) -> int:
         """Total bytes the selected rows will move, for the estimate."""
-        uploads = [entry for entry in entries if entry.status == "upload"]
+        uploads = [entry for entry in entries if entry.status in {"upload", "upload_update"}]
         downloads = sum(
             int(entry.remote.size or 0)
             for entry in entries
-            if entry.status == "download" and entry.remote is not None
+            if entry.status in {"download", "remote_changed"} and entry.remote is not None
         )
         return self._upload_bytes(uploads) + downloads
 
@@ -919,7 +1093,7 @@ class SyncEngine:
             while queue or pending:
                 if self._aborted():
                     publish()
-                    self._flush_index(index_target)
+                    self._flush_index(index_target, force=True)
                     result.cancelled = True
                     result.errors.append("Sync cancelled.")
                     for future in pending:
@@ -980,6 +1154,7 @@ class SyncEngine:
         """Count one book as failed without stopping the rest of the pass."""
         result.failed += 1
         result.errors.append(f"{entry.display()}: {exc}")
+        result.failed_keys.append(entry.key)
         log.warning("Upload failed for %s", entry.key, exc_info=True)
 
     def _prepare_upload(self, entry: ReconcileEntry) -> UploadJob | None:
@@ -1020,6 +1195,7 @@ class SyncEngine:
             name=name,
             parent_id=folder.id,
             item_id=item_id,
+            if_match=entry.remote.e_tag if entry.status == "upload_update" and entry.remote else "",
         )
 
     def _send_upload(self, job: UploadJob, meter: TransferMeter) -> RemoteItem:
@@ -1032,7 +1208,13 @@ class SyncEngine:
         started = self.clock()
         try:
             return self._upload_with_fallback(
-                self.settings.drive_id, job.parent_id, job.name, job.path, job.item_id, report
+                self.settings.drive_id,
+                job.parent_id,
+                job.name,
+                job.path,
+                job.item_id,
+                report,
+                if_match=job.if_match,
             )
         finally:
             #: Wall time of this file alone, including the 404 retry path.
@@ -1052,7 +1234,7 @@ class SyncEngine:
         except Exception as exc:  # noqa: BLE001 - isolate per book
             self._report_upload_failure(result, entry, exc)
             return entry
-        self.state.mark_exported(
+        self._persist_upload(
             ExportRecord(
                 book_id=job.book_id,
                 fmt=job.fmt,
@@ -1062,9 +1244,9 @@ class SyncEngine:
                 e_tag=uploaded.e_tag,
                 size=job.size,
                 local_mtime=job.mtime,
-            )
+            ),
+            uploaded,
         )
-        self._persist_link(job.book_id, uploaded)
         result.exported += 1
         return replace(
             entry,
@@ -1073,12 +1255,60 @@ class SyncEngine:
             transfer=format_transfer(job.size, job.seconds),
         )
 
+    def _apply_remote_update(
+        self,
+        entry: ReconcileEntry,
+        temp_dir: str,
+        index: int,
+        result: SyncResult,
+        on_progress: Callable[[int], None] | None = None,
+    ) -> RemoteItem:
+        """Replace a linked calibre format with its changed OneDrive version."""
+        remote = entry.remote
+        book = entry.local
+        if remote is None or book is None:
+            raise SyncError("No linked calibre book for this OneDrive update.")
+        path = self._download(remote, temp_dir, prefix=f"{index:04d}-", on_progress=on_progress)
+        book_id = self.update_book(book.book_id, path, remote.extension)
+        if not book_id:
+            raise SyncError("calibre did not accept the updated book file.")
+        drive_id = remote.drive_id or self.settings.drive_id
+        # Record the completed calibre operation before any other bookkeeping;
+        # a cancellation or crash now cannot import the same remote item again.
+        info = self.library.format_file(book.book_id, remote.extension)
+        local_mtime = float(info[1]) if info is not None else 0.0
+        local_size = int(info[2]) if info is not None else int(remote.size or 0)
+        self.state.mark_imported(
+            drive_id,
+            remote.id,
+            name=remote.name,
+            e_tag=remote.e_tag,
+            size=remote.size,
+            book_id=book.book_id,
+        )
+        self.state.mark_exported(
+            ExportRecord(
+                book_id=book.book_id,
+                fmt=remote.extension,
+                drive_id=drive_id,
+                item_id=remote.id,
+                name=remote.name,
+                e_tag=remote.e_tag,
+                size=local_size,
+                local_mtime=local_mtime,
+            )
+        )
+        self._persist_link(book.book_id, remote)
+        result.updated += 1
+        return remote
+
     def _apply_download(
         self,
         entry: ReconcileEntry,
         temp_dir: str,
         index: int,
         result: SyncResult,
+        on_progress: Callable[[int], None] | None = None,
     ) -> RemoteItem:
         """Import one row's file into calibre; returns the file as it stands now.
 
@@ -1089,11 +1319,22 @@ class SyncEngine:
         remote = entry.remote
         if remote is None:
             raise SyncError("No OneDrive file for this row.")
-        path = self._download(remote, temp_dir, prefix=f"{index:04d}-")
+        path = self._download(remote, temp_dir, prefix=f"{index:04d}-", on_progress=on_progress)
         book_id = self.add_book(path)
         if not book_id:
             raise SyncError("calibre did not return a book id.")
         drive_id = remote.drive_id or self.settings.drive_id
+        # The calibre add is irreversible from this engine's point of view.
+        # Persist it before a best-effort rename so a crash cannot cause a
+        # second imported copy on the next Download all pass.
+        self.state.mark_imported(
+            drive_id,
+            remote.id,
+            name=remote.name,
+            e_tag=remote.e_tag,
+            size=remote.size,
+            book_id=book_id,
+        )
         remote = self._rename_imported(drive_id, remote, book_id, result)
         self.state.mark_imported(
             drive_id,
@@ -1172,6 +1413,8 @@ class SyncEngine:
             self.state.unlink_book(link.book_id)
         result.deleted += 1
         self._index_dirty = True
+        self._index_changes += 1
+        self._index_change_total += 1
 
     def _upload_with_fallback(
         self,
@@ -1181,7 +1424,11 @@ class SyncEngine:
         path: str,
         item_id: str,
         on_progress: Callable[[int], None] | None = None,
+        if_match: str = "",
     ) -> RemoteItem:
+        options = {"on_progress": on_progress}
+        if if_match:
+            options["if_match"] = if_match
         if item_id:
             try:
                 return self.graph.upload_file(
@@ -1191,15 +1438,13 @@ class SyncEngine:
                     path,
                     item_id=item_id,
                     conflict="rename",
-                    on_progress=on_progress,
+                    **options,
                 )
             except GraphError as exc:
                 if exc.status != 404:
                     raise
                 log.info("Previous OneDrive item is gone; uploading %s again", name)
-        return self.graph.upload_file(
-            drive_id, parent_id, name, path, conflict="rename", on_progress=on_progress
-        )
+        return self.graph.upload_file(drive_id, parent_id, name, path, conflict="rename", **options)
 
     # -- calibre index ------------------------------------------------------
 
@@ -1233,7 +1478,9 @@ class SyncEngine:
         except Exception:  # noqa: BLE001 - a broken index counts as missing
             log.warning("Could not read the OneDrive index", exc_info=True)
             return None
-        return index if index.books else None
+        if not index.books or not index.belongs_to(self.index_library_id, self.settings.folder_id):
+            return None
+        return index
 
     def _prune_stale_links(self, remote_items: list[RemoteItem]) -> None:
         """Forget links whose file has vanished from the selected folder.
@@ -1282,9 +1529,13 @@ class SyncEngine:
         except Exception:  # noqa: BLE001 - a broken index must not stop a scan
             log.warning("Could not read the OneDrive index", exc_info=True)
             return item, None
-        return item, (index if index.books else None)
+        if not index.books or not index.belongs_to(self.index_library_id, self.settings.folder_id):
+            return item, None
+        return item, index
 
-    def _flush_index(self, result: SyncResult | None = None, fraction: float = 0.95) -> None:
+    def _flush_index(
+        self, result: SyncResult | None = None, fraction: float = 0.95, *, force: bool = False
+    ) -> None:
         """Push the index file whenever the last book changed what it says.
 
         The index is what makes the next scan deterministic, so it has to
@@ -1299,10 +1550,19 @@ class SyncEngine:
         """
         if not self._index_dirty:
             return
-        if self._index_skip > 0:
+        if (
+            not force
+            and self._index_change_total > INDEX_DEBOUNCE_AFTER
+            and self._index_changes < INDEX_BATCH_SIZE
+        ):
+            return
+        if self._index_skip > 0 and not force:
             self._index_skip -= 1
             return
+        if force:
+            self._index_skip = 0
         self._index_dirty = False
+        self._index_changes = 0
         self._report(fraction, _("Writing the OneDrive index…"))
         try:
             written = self._write_index_from_state(self._index_item)
@@ -1338,6 +1598,8 @@ class SyncEngine:
         index = build_index(
             book_remotes,
             generated=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            library=self.index_library_id,
+            folder_id=self.settings.folder_id,
         )
         with tempfile.TemporaryDirectory(prefix="onedrive-index-", dir=self.temp_root) as temp_dir:
             path = os.path.join(temp_dir, INDEX_FILENAME)

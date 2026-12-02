@@ -25,7 +25,7 @@ except ImportError:  # pragma: no cover - only hit outside the calibre runtime
 _PLUGIN_KEY = "plugins/onedrive_sync"
 _REFRESH_TOKEN_KEY = "onedrive_sync.refresh_token"
 
-EXPORT_FORMATS = ("epub_or_pdf", "epub", "pdf")
+EXPORT_FORMATS = ("epub_or_pdf", "epub", "pdf", "azw3", "mobi", "fb2", "cbz", "txt")
 DEFAULT_EXPORT_FORMAT = "epub_or_pdf"
 DEFAULT_SYNC_INTERVAL = 15
 MIN_SYNC_INTERVAL = 1
@@ -59,6 +59,8 @@ class Settings:
     upload_workers: int = DEFAULT_UPLOAD_WORKERS
     #: Upload a book as soon as calibre adds it (the only automatic path).
     auto_upload_new_books: bool = True
+    #: Download unmatched EPUB/PDF files temporarily to improve matching.
+    remote_metadata_scan: bool = True
     import_enabled: bool = True
     export_enabled: bool = True
     auto_sync: bool = True
@@ -102,6 +104,23 @@ class Settings:
 
 DEFAULTS = Settings().as_dict()
 
+#: Preferences that belong to one calibre library/destination combination.
+#: Account credentials and the debug flag remain shared between libraries.
+_LIBRARY_PROFILE_FIELDS = frozenset(
+    {
+        "drive_id",
+        "folder_id",
+        "folder_path",
+        "folder_name",
+        "export_format",
+        "upload_workers",
+        "auto_upload_new_books",
+        "remote_metadata_scan",
+    }
+)
+_LIBRARY_PROFILES_KEY = "library_profiles"
+_ACTIVE_LIBRARY_ID = ""
+
 prefs = None
 if JSONConfig is not None:
     prefs = JSONConfig(_PLUGIN_KEY)
@@ -109,22 +128,75 @@ if JSONConfig is not None:
         prefs.defaults[_key] = _value
 
 
+def activate_library(library_id: str) -> None:
+    """Select the library whose persisted profile subsequent calls should use.
+
+    calibre has one active library per GUI. Keeping that context here lets the
+    automatic-upload callbacks, configuration dialog and toolbar action all
+    load the same profile without duplicating path bookkeeping at every call.
+    An empty id keeps the legacy, unscoped behaviour used outside calibre.
+    """
+    global _ACTIVE_LIBRARY_ID
+    _ACTIVE_LIBRARY_ID = str(library_id or "")
+
+
+def active_library_id() -> str:
+    """The calibre library selected for configuration/state operations."""
+    return _ACTIVE_LIBRARY_ID
+
+
+def _library_profiles() -> tuple[dict, bool]:
+    if prefs is None:
+        return {}, False
+    try:
+        profiles = prefs.get(_LIBRARY_PROFILES_KEY, {}) or {}
+    except Exception:  # noqa: BLE001 - corrupt optional state falls back safely
+        return {}, False
+    if not isinstance(profiles, dict):
+        return {}, False
+    return profiles, bool(profiles)
+
+
 def load_settings() -> Settings:
-    """Load the persisted settings into a fresh :class:`Settings`."""
+    """Load global settings plus the active calibre library's profile.
+
+    An installation upgrading from the old single-profile layout has no
+    ``library_profiles`` map yet. Its existing settings are therefore used as
+    a migration default once. After any profile is saved, other libraries start
+    with no destination instead of silently inheriting another library's books.
+    """
     if prefs is None:
         return Settings.from_dict(DEFAULTS)
     data = {key: prefs.get(key, default) for key, default in DEFAULTS.items()}
+    profiles, has_profiles = _library_profiles()
+    if _ACTIVE_LIBRARY_ID and has_profiles:
+        profile = profiles.get(_ACTIVE_LIBRARY_ID) or {}
+        if isinstance(profile, dict):
+            data.update({key: value for key, value in profile.items() if key in data})
+        if _ACTIVE_LIBRARY_ID not in profiles:
+            for key in _LIBRARY_PROFILE_FIELDS:
+                data[key] = DEFAULTS[key]
+            data.update(drive_id="", folder_id="", folder_path="", folder_name="")
     if not str(data.get("client_id") or "").strip():
         data["client_id"] = DEFAULT_CLIENT_ID
     return Settings.from_dict(data)
 
 
 def save_settings(settings: Settings) -> None:
-    """Persist ``settings`` (no-op outside the calibre runtime)."""
+    """Persist global options and the active library's destination profile."""
     if prefs is None:
         return
-    for key, value in settings.as_dict().items():
-        prefs.set(key, value)
+    values = settings.as_dict()
+    for key, value in values.items():
+        if not _ACTIVE_LIBRARY_ID or key not in _LIBRARY_PROFILE_FIELDS:
+            prefs.set(key, value)
+    if not _ACTIVE_LIBRARY_ID:
+        return
+    profiles, _present = _library_profiles()
+    profiles[_ACTIVE_LIBRARY_ID] = {
+        key: values[key] for key in _LIBRARY_PROFILE_FIELDS if key in values
+    }
+    prefs.set(_LIBRARY_PROFILES_KEY, profiles)
 
 
 def is_configured(settings: Settings | None = None) -> bool:

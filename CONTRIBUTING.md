@@ -19,7 +19,7 @@ Thanks for your interest in `calibre-onedrive-sync`!
 | `src/` | All plugin source (contents become the zip). |
 | `src/common/` | Calibre-independent, unit-testable logic. |
 | `src/gui/` | Calibre/Qt UI (guarded imports). |
-| `tests/` | pytest suite (imports from `src/`). |
+| `tests/` | pytest suite (imports from `src/`); offline by default, plus an opt-in live smoke module. |
 | `dist/` | Build output only — **gitignored, never committed**. |
 
 ## Workflow
@@ -30,7 +30,10 @@ Thanks for your interest in `calibre-onedrive-sync`!
 3. GUI code uses guarded imports so `src/` stays importable without calibre/Qt
    (the shims in `tests/` make this possible).
 4. Add/update tests for any new logic, and update `README.md` /
-   `AGENTS.md` when user-visible behaviour or the layout changes.
+   `AGENTS.md` when user-visible behaviour or the layout changes. The default
+   `pytest` suite must stay **offline**: use the injectable `transport` /
+   `downloader` seams, never a real Graph call. Manual checks against Microsoft
+   belong in the opt-in live smoke module described below.
 5. Run the checks before pushing:
 
    ```bash
@@ -44,21 +47,92 @@ Thanks for your interest in `calibre-onedrive-sync`!
 
 6. Open a pull request, keeping it scoped to a single feature.
 
+## Unit tests vs. opt-in live smoke tests
+
+`pytest` is the source of truth and runs entirely against fakes; CI never
+contacts Microsoft and never needs credentials. On top of that,
+`tests/test_live_smoke.py` is an **optional manual harness** for checking the
+real Graph path (sign-in, list, small upload, download, delete). It is separate
+from the unit suite and **skipped by default** — `pytest -ra` prints the reason
+(`live Microsoft Graph smoke tests are opt-in; …`).
+
+It runs only when all of the following are true:
+
+- `ONEDRIVE_SYNC_LIVE_TESTS=1` is set;
+- a real calibre install is importable in the running interpreter (the headless
+  shims from `tests/` are deliberately not accepted), and
+- `ONEDRIVE_SYNC_LIVE_REFRESH_TOKEN` and `ONEDRIVE_SYNC_LIVE_FOLDER` are set;
+  `ONEDRIVE_SYNC_LIVE_CLIENT_ID` optionally overrides the shared app ID.
+
+### Setup
+
+1. Use a **disposable Microsoft account and an already existing, dedicated,
+   empty OneDrive folder**, e.g. `/onedrive-sync-live` (the harness creates no
+   folders). Never point the harness at a real
+   backup folder, a calibre library or the drive root: the test refuses a
+   non-empty folder, but a dedicated account is still the right isolation.
+2. Get a refresh token for that account with the plugin's own device-code flow.
+   Run this from the repository root in a shell you trust; with PowerShell set
+   `$env:PYTHONPATH="src"` first instead of the prefix:
+
+   ```bash
+   PYTHONPATH=src python -c "
+   from onedrive_sync.common import oauth
+   from onedrive_sync.common.defaults import DEFAULT_CLIENT_ID
+   code = oauth.start_device_code(DEFAULT_CLIENT_ID)
+   print(code.message or f'{code.verification_uri} -> {code.user_code}')
+   print(oauth.poll_device_code(DEFAULT_CLIENT_ID, code).refresh_token)
+   "
+   ```
+
+3. Run the module, for example (PowerShell uses
+   `$env:NAME="value"` per variable):
+
+   ```bash
+   ONEDRIVE_SYNC_LIVE_TESTS=1 \
+   ONEDRIVE_SYNC_LIVE_FOLDER=/onedrive-sync-live \
+   ONEDRIVE_SYNC_LIVE_REFRESH_TOKEN='<token>' \
+   pytest tests/test_live_smoke.py -v
+   ```
+
+### Safety cautions
+
+- **The refresh token is a live credential.** It grants
+  `Files.ReadWrite.All` on that account. Keep it out of the repository, shell
+  history, screenshots, logs and CI secrets; pass it through the environment of
+  a single shell. Treat a leaked token as compromised and revoke the plugin's
+  access in the account's Microsoft privacy settings.
+- Microsoft rotates refresh tokens. Each live run may invalidate the token you
+  pasted, so obtain a new one (step 2) and do not share it between machines or
+  parallel runs.
+- The harness creates exactly one uniquely named
+  `onedrive-sync-live-smoke-<uuid>.txt`, lists the folder, downloads that file,
+  deletes that same item id and checks the folder is empty again. It never uses
+  **Clear backup**, never deletes by folder listing, never imports into calibre
+  and never touches a calibre library. If a run is interrupted, delete the
+  leftover smoke file by hand in OneDrive (the next run expects an empty
+  folder).
+- Live tests are **not** part of CI and must not be added to it.
+
 ## Hard product constraints
 
 - **No password handling and no cloud SDK.** Authentication uses the OAuth 2.0
   device-code flow; the plugin stores only a refresh token and keeps the access
   token in memory. Do not add `requests`, MSAL, or other third-party runtime
   dependencies.
-- **Keep Graph access folder-scoped.** The app requests `Files.ReadWrite.All` so
-  shared folders work, but the plugin must only modify the selected folder and
-  its export subfolder.
+- **Keep Graph access folder-scoped.** The app requests `Files.ReadWrite.All`,
+  but the plugin works only on the user's own OneDrive (`/me/drive`) and may
+  only touch the **direct children of the selected folder**. There is no export
+  subfolder: exports go straight into the selected folder. Subfolders are never
+  listed, entered, downloaded from or deleted into, and shared drives/drive
+  shortcuts are not offered.
 - **Do not sync a library into itself.** The target must be a dedicated OneDrive
   folder, never the calibre library folder.
 - **Runtime dependencies are calibre-bundled only.** pytest/ruff live only in
   CI/dev and are never imported by plugin runtime code.
 - **Network code goes through `common.http`.** Use the injectable transport and
-  downloader seams so tests never contact Microsoft.
+  downloader seams so the unit tests never contact Microsoft; any real-API
+  check is the opt-in live smoke module (see above), never part of `pytest`.
 
 ## User-facing strings
 

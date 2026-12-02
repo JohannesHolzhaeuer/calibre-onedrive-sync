@@ -25,6 +25,7 @@ from ..common.auth import AuthManager
 from ..common.auto_upload import AUTO_UPLOAD_DELAY_MS, BookUploadQueue
 from ..common.config import (
     ConfigTokenStore,
+    activate_library,
     get_refresh_token,
     is_configured,
     load_settings,
@@ -39,12 +40,19 @@ from ..common.state import StateStore, default_state_path
 from ..common.sync import SyncEngine
 from .config_widget import open_config as open_config_dialog
 from .folder_picker import open_folder_picker
-from .library import CalibreLibrary, add_book_to_library, read_metadata
+from .library import (
+    CalibreLibrary,
+    add_book_to_library,
+    library_display_name,
+    library_identity,
+    read_metadata,
+)
 from .library_watch import LibraryWatcher
 from .review_dialog import ReviewDialog
 from .sync_job import (
     MainThreadBookAdder,
     MainThreadBookLinker,
+    MainThreadBookUpdater,
     start_apply_job,
     start_index_job,
     start_scan_job,
@@ -78,6 +86,8 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
     def genesis(self):
         """Set up the action icon, job callbacks and the add-books hook."""
         self._job = None
+        self._library_id = library_identity(self.gui)
+        activate_library(self._library_id)
         self._state: StateStore | None = None
         self._engine: SyncEngine | None = None
         self._library: CalibreLibrary | None = None
@@ -99,6 +109,11 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
         self._auto_timer.setSingleShot(True)
         self._auto_timer.setInterval(int(AUTO_UPLOAD_DELAY_MS))
         self._auto_timer.timeout.connect(self._upload_new_books)
+        self._auto_wait_timer = QTimer(self)
+        self._auto_wait_timer.setSingleShot(True)
+        self._auto_wait_timer.setInterval(250)
+        self._auto_wait_timer.timeout.connect(self._drain_after_auto)
+        self._after_auto = None
         self.qaction.setIcon(
             get_icons(  # noqa: F821 - injected by calibre's plugin loader
                 "resources/images/onedrive.png", "onedrive_sync"
@@ -117,19 +132,78 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
 
     def shutting_down(self):
         """Stop watching for new books and close the sync state on shutdown."""
+        self._after_auto = None
+        self._auto_wait_timer.stop()
         self._stop_auto_upload()
         if self._job is None:
             self._close_state()
 
+    def library_changed(self, _db) -> None:
+        """Rebind all future work when calibre switches to another library.
+
+        Running jobs are aborted, not detached: their captured adapters keep
+        late writes in the old library and completion callbacks release their
+        own state. New jobs use the new library's settings and SQLite scope.
+        """
+        self._after_auto = None
+        self._auto_wait_timer.stop()
+        self._abort_job(self._job)
+        self._abort_auto_upload()
+        if self._review_dialog is not None:
+            self._review_dialog.reject()
+        self._stop_auto_upload()
+        self._activate_current_library()
+        if self._job is None:
+            self._close_state()
+        self._install_auto_upload()
+
     # -- actions ------------------------------------------------------------
+
+    def _activate_current_library(self) -> None:
+        self._library_id = library_identity(self.gui)
+        activate_library(self._library_id)
 
     def open_config(self) -> bool:
         """Open the configuration dialog; returns True when it was accepted."""
+        self._activate_current_library()
         accepted = open_config_dialog(self.gui)
         if accepted:
             # The folder or the auto-upload toggle may have changed.
             self._install_auto_upload()
         return accepted
+
+    def _defer_until_auto_finishes(self, continuation) -> bool:
+        """Serialize a manual action behind the automatic writer, if one exists.
+
+        Abort is cooperative: files already on the wire still finish. Starting a
+        second engine immediately would therefore race SQLite and the index even
+        though the first job had been marked for cancellation. Keep one pending
+        continuation and run it from the completion callback (or the watchdog
+        used for calibre jobs killed before their callback was queued).
+        """
+        self._clear_finished_auto_job()
+        if self._auto_job is None:
+            return False
+        self._after_auto = continuation
+        self._abort_auto_upload()
+        self._show_status(_("Waiting for the automatic OneDrive upload to stop…"))
+        if not self._auto_wait_timer.isActive():
+            self._auto_wait_timer.start()
+        return True
+
+    def _drain_after_auto(self) -> None:
+        pending = self._after_auto
+        if pending is None:
+            return
+        self._clear_finished_auto_job()
+        if self._auto_job is not None:
+            self._auto_wait_timer.start()
+            return
+        self._after_auto = None
+        self._auto_wait_timer.stop()
+        pending()
+
+    # -- actions ------------------------------------------------------------
 
     def sync_now(self, *args):
         """Toolbar entry point: always the manual review flow."""
@@ -150,17 +224,24 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
             return
         if self._job is not None:
             return
-        # A manual pass and the automatic upload must not write the state at once.
-        self._abort_auto_upload()
+        self._activate_current_library()
+        self._install_auto_upload()
+        if self._defer_until_auto_finishes(self.review_now):
+            return
         settings = self._settings_for()
         if settings is None:
             return
-        self._install_auto_upload()
         if not self._prepare_engine(settings):
             return
+        previous_target = (settings.drive_id, settings.folder_id)
         if not self._ensure_folder(settings):
             self._close_state()
             return
+        if previous_target != (settings.drive_id, settings.folder_id):
+            # The picker needs an engine, but its sync records belong to the
+            # destination selected inside it. Rebind only the SQLite store.
+            if not self._rebind_destination(settings):
+                return
         self._open_window()
 
     def _open_window(self) -> None:
@@ -170,7 +251,17 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
         the user works in calibre or minimizes the window, and the flow ends
         through :meth:`_on_review_finished` when the window closes.
         """
+        settings = self._engine.settings
         dialog = ReviewDialog(parent=self.gui)
+        dialog.set_context(
+            library=library_display_name(self.gui),
+            account=getattr(settings, "account_name", ""),
+            folder=(
+                getattr(settings, "folder_path", "")
+                or getattr(settings, "folder_name", "")
+                or getattr(settings, "folder_id", "")
+            ),
+        )
         dialog.start_scanning(_("Checking the OneDrive folder for a calibre index…"))
         dialog.bulk_requested.connect(self._on_bulk_request)
         dialog.finished.connect(self._on_review_finished)
@@ -188,6 +279,8 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
         if dialog is None:
             return
         self._review_dialog = None
+        self._after_auto = None
+        self._auto_wait_timer.stop()
         dialog.deleteLater()
         self._finish_review(dialog, result == QDialog.DialogCode.Accepted)
 
@@ -268,6 +361,9 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
             return
 
         if not available:
+            if self._offer_folder_adoption():
+                self._start_scan()
+                return
             settings = self._engine.settings
             if not self._offer_fresh_upload(settings):
                 self._stop_window(_("OneDrive sync cancelled."))
@@ -330,6 +426,8 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
             self._close_state()
             return
         self._remember_folder(settings, folder)
+        if not self._rebind_destination(settings):
+            return
         self._open_window()
 
     def _pick_folder(self, settings):
@@ -363,6 +461,22 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
             save_settings(settings)
         except Exception:  # noqa: BLE001 - the session still works
             log.warning("Could not save the selected OneDrive folder", exc_info=True)
+
+    def _offer_folder_adoption(self) -> bool:
+        """Offer the safe default before mentioning destructive recovery."""
+        parent = self._review_dialog if self._review_dialog is not None else self.gui
+        answer = QMessageBox.question(
+            parent,
+            _("OneDrive Sync"),
+            _(
+                "No usable calibre index was found. Review the existing files without "
+                "deleting anything? You can match them and rebuild the index from "
+                "the review window. Choose No only to see the clear-and-upload option."
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        return answer == QMessageBox.StandardButton.Yes
 
     def _offer_fresh_upload(self, settings) -> bool:
         """Ask whether to empty the folder and upload the whole library."""
@@ -417,6 +531,34 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
         self._linker = linker
         return True
 
+    def _rebind_destination(self, settings) -> bool:
+        """Move a newly configured engine to its destination-scoped state."""
+        if not self._library_id or not isinstance(self._state, StateStore):
+            return True
+        try:
+            replacement = StateStore(
+                default_state_path(
+                    library_id=self._library_id,
+                    drive_id=settings.drive_id,
+                    folder_id=settings.folder_id,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - configuration/runtime failure
+            QMessageBox.warning(
+                self.gui,
+                _("OneDrive Sync"),
+                _("Could not open the destination sync state: {message}").format(message=exc),
+            )
+            return False
+        previous, self._state = self._state, replacement
+        if self._engine is not None:
+            self._engine.state = replacement
+        try:
+            previous.close()
+        except Exception:  # noqa: BLE001 - replacement is already usable
+            log.debug("Could not close the old destination state", exc_info=True)
+        return True
+
     def _build_engine(self, settings, *, add_book=None):
         """Build the graph/state/library stack; the caller owns the state.
 
@@ -428,17 +570,36 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
         library = CalibreLibrary(self.gui)
         auth = AuthManager(settings.client_id, ConfigTokenStore())
         graph = GraphClient(auth)
-        state = StateStore(default_state_path())
+        state = StateStore(
+            default_state_path(
+                library_id=self._library_id,
+                drive_id=settings.drive_id,
+                folder_id=settings.folder_id,
+            )
+        )
         try:
-            linker = MainThreadBookLinker(self._store_link, parent=self.gui)
+            # Bind calibre writes to this exact database adapter. A late callback
+            # after a library switch must never write the old book id into the
+            # newly opened library.
+            linker = MainThreadBookLinker(
+                lambda link: library.set_identifier(
+                    link.book_id, ONEDRIVE_IDENTIFIER, link.web_url or link.item_id
+                ),
+                parent=self.gui,
+            )
+            updater = MainThreadBookUpdater(
+                lambda payload: library.update_format(*payload), parent=self.gui
+            )
             engine = SyncEngine(
                 graph,
                 state,
                 library,
                 settings,
                 add_book=add_book,
+                update_book=lambda book_id, path, fmt: updater((book_id, path, fmt)),
                 link_book=linker,
                 metadata_reader=read_metadata,
+                library_id=self._library_id,
             )
         except Exception:  # noqa: BLE001 - re-raised for the caller's own message
             try:
@@ -485,7 +646,10 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
             return
         # calibre reports new books from its own DBListener thread; the queue and
         # the timer belong to the GUI thread, so the delivery is queued explicitly.
-        watcher.books_created.connect(self._on_books_created, Qt.ConnectionType.QueuedConnection)
+        watcher.books_created.connect(
+            lambda ids, current=watcher: self._on_watcher_books(current, ids),
+            Qt.ConnectionType.QueuedConnection,
+        )
         self._auto_watcher = watcher
 
     def _stop_auto_upload(self) -> None:
@@ -502,6 +666,10 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
         return bool(
             settings.auto_upload_new_books and is_configured(settings) and get_refresh_token()
         )
+
+    def _on_watcher_books(self, watcher, book_ids) -> None:
+        if watcher is self._auto_watcher:
+            self._on_books_created(book_ids)
 
     def _on_books_created(self, book_ids) -> None:
         """Queue a book calibre has just created and arm the batch timer."""
@@ -559,28 +727,40 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
             return
         self._auto_job = None
         self._close_auto_state()
-        if job is None:
-            return
-        result = getattr(job, "result", None)
-        if self._job_cancelled(job):
-            log.info("Automatic OneDrive upload cancelled")
-            self._show_status(_("Automatic OneDrive upload cancelled."))
-            return
-        if getattr(job, "failed", False):
-            message = str(getattr(job, "exception", "") or _("Unknown error"))
-            log.warning("Automatic OneDrive upload failed: %s", message)
-            self._show_status(
-                _("Automatic OneDrive upload failed: {message}").format(message=message)
-            )
-            return
-        if result is None:
-            return
-        for message in result.errors:
-            log.warning("Automatic OneDrive upload error: %s", message)
-        self._show_status(result.summary())
-        if self._review_dialog is not None and self._job is None and self._engine is not None:
-            # The open window still shows the book as pending; refresh the rows.
-            self._start_scan()
+        pending = self._after_auto
+        self._after_auto = None
+        self._auto_wait_timer.stop()
+        try:
+            if job is None:
+                return
+            result = getattr(job, "result", None)
+            if self._job_cancelled(job):
+                log.info("Automatic OneDrive upload cancelled")
+                self._show_status(_("Automatic OneDrive upload cancelled."))
+                return
+            if getattr(job, "failed", False):
+                message = str(getattr(job, "exception", "") or _("Unknown error"))
+                log.warning("Automatic OneDrive upload failed: %s", message)
+                self._show_status(
+                    _("Automatic OneDrive upload failed: {message}").format(message=message)
+                )
+                return
+            if result is None:
+                return
+            for message in result.errors:
+                log.warning("Automatic OneDrive upload error: %s", message)
+            self._show_status(result.summary())
+            if (
+                pending is None
+                and self._review_dialog is not None
+                and self._job is None
+                and self._engine is not None
+            ):
+                # The open window still shows the book as pending; refresh the rows.
+                self._start_scan()
+        finally:
+            if pending is not None:
+                pending()
 
     def _clear_finished_auto_job(self) -> None:
         """Forget an automatic upload calibre finished without a callback."""
@@ -719,7 +899,7 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
         if action == "apply":
             self._apply_selected()
             return
-        if action in {"upload_all", "download_all", "clear_backup"}:
+        if action in {"upload_all", "download_all", "rebuild_index", "clear_backup"}:
             self._next_task = ""
             self._start_task(action)
 
@@ -728,11 +908,13 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
         dialog = self._review_dialog
         plan = self._scan_plan
         if dialog is None or plan is None:
+            self._close_state()
             return
-        self._abort_auto_upload()
         selected = dialog.selected_entries()
         if not selected:
             QMessageBox.information(self.gui, _("OneDrive Sync"), plan.summary())
+            return
+        if self._defer_until_auto_finishes(self._apply_selected):
             return
         self._job = start_apply_job(
             self.gui.job_manager,
@@ -757,13 +939,16 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
             return _("Uploading every book to OneDrive")
         if task == "download_all":
             return _("Downloading every OneDrive book")
+        if task == "rebuild_index":
+            return _("Rebuilding the OneDrive index")
         if task == "clear_backup":
             return _("Clearing the OneDrive backup")
         return _("OneDrive Sync")
 
     def _start_task(self, task: str, status: str | None = None) -> None:
         """Run a bulk review action (upload all / download all / clear) as a job."""
-        self._abort_auto_upload()
+        if self._defer_until_auto_finishes(lambda: self._start_task(task, status)):
+            return
         self._task = task
         self._job = start_task_job(
             self.gui.job_manager,
@@ -786,6 +971,8 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
             return _("Uploading every book to OneDrive…")
         if task == "download_all":
             return _("Downloading every OneDrive book…")
+        if task == "rebuild_index":
+            return _("Rebuilding the OneDrive index…")
         if task == "clear_backup":
             return _("Deleting the OneDrive backup…")
         return _("Working on OneDrive…")
@@ -839,9 +1026,13 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
         summary = result.summary()
         for message in result.errors:
             log.warning("OneDrive action error: %s", message)
-        self._end_task(dialog, summary, errors=result.errors)
+        self._end_task(
+            dialog, summary, errors=result.errors, failed_keys=getattr(result, "failed_keys", ())
+        )
 
-    def _end_task(self, dialog, message: str, *, errors=(), warning: bool = False) -> None:
+    def _end_task(
+        self, dialog, message: str, *, errors=(), failed_keys=(), warning: bool = False
+    ) -> None:
         """Finish a bulk action: report it, then let the window show the result.
 
         With the window still open the rows are scanned again, because an upload
@@ -857,6 +1048,7 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
                 return
             self._report_errors(message, errors)
             return
+        dialog.set_failures(failed_keys, message, errors)
         dialog.finish_task(message)
         self._show_status(message)
         if warning:
@@ -969,7 +1161,12 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
             return
         for message in result.errors:
             log.warning("Sync error: %s", message)
-        self._end_task(self._review_dialog, result.summary(), errors=result.errors)
+        self._end_task(
+            self._review_dialog,
+            result.summary(),
+            errors=result.errors,
+            failed_keys=getattr(result, "failed_keys", ()),
+        )
 
     def _report_errors(self, summary: str, errors, parent=None) -> None:
         """Show the result box; the errors are listed, ten at most."""
