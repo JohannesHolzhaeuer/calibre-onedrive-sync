@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from qt.core import QDialog, pyqtSignal
+from qt.core import QDialog, QThread, pyqtSignal
 
 from onedrive_sync.common.oauth import DeviceCode, TokenSet
 from onedrive_sync.gui import auth_dialog
@@ -133,6 +133,33 @@ def test_dialog_start_and_show_code(dialog):
 
     widget._open_browser()
     assert opened[-1] == "https://microsoft.test/device"
+
+
+def test_dialog_start_is_a_no_op_without_a_worker(dialog):
+    widget, _opened = dialog
+    widget._worker = None
+    widget.start()
+    assert widget._worker is None
+
+
+def test_dialog_start_registers_a_real_qthread_worker(monkeypatch):
+    """A real worker is tracked until Qt reports it finished."""
+    monkeypatch.setattr(auth_dialog.webbrowser, "open", lambda _url: None)
+    widget = DeviceCodeDialog(FakeAuth())
+    worker = widget._worker
+    assert isinstance(worker, QThread)
+
+    try:
+        widget.start()
+        assert worker.started
+        assert worker in auth_dialog._ACTIVE_WORKERS
+
+        # The Qt shim never runs the thread body; emit ``finished`` as calibre's
+        # event loop would once the worker returned.
+        worker.finished.emit()
+        assert worker not in auth_dialog._ACTIVE_WORKERS
+    finally:
+        auth_dialog._ACTIVE_WORKERS.discard(worker)
 
 
 def test_dialog_show_code_ignores_browser_errors(dialog, monkeypatch):

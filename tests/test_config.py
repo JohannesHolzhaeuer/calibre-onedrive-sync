@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import sys
+import types
+from pathlib import Path
+
 from onedrive_sync.common import config
 from onedrive_sync.common.config import ConfigTokenStore, Settings
 
@@ -231,3 +235,62 @@ def test_legacy_settings_are_used_until_the_first_profile_is_saved(prefs_backend
         assert config.load_settings().folder_id == ""
     finally:
         config.activate_library("")
+
+
+def test_import_bootstrap_registers_defaults_with_jsonconfig(monkeypatch):
+    """Importing the module seeds a fresh JSONConfig with every default."""
+
+    class FakeJSONConfig:
+        instances = []
+
+        def __init__(self, key):
+            self.key = key
+            self.defaults = {}
+            FakeJSONConfig.instances.append(self)
+
+    calibre_config = types.ModuleType("calibre.utils.config")
+    calibre_config.JSONConfig = FakeJSONConfig
+    calibre_utils = types.ModuleType("calibre.utils")
+    calibre_utils.config = calibre_config
+    monkeypatch.setitem(sys.modules, "calibre.utils", calibre_utils)
+    monkeypatch.setitem(sys.modules, "calibre.utils.config", calibre_config)
+
+    # Execute the real source in a throwaway namespace instead of reloading the
+    # imported module: the latter would recreate the shared Settings type.
+    source_path = config.__file__
+    source = Path(source_path).read_text(encoding="utf-8")
+    probe_name = "onedrive_sync.common._config_import_probe"
+    probe = types.ModuleType(probe_name)
+    probe.__package__ = "onedrive_sync.common"
+    probe.__file__ = source_path
+    monkeypatch.setitem(sys.modules, probe_name, probe)
+    exec(compile(source, source_path, "exec"), probe.__dict__)
+
+    created = FakeJSONConfig.instances[-1]
+    assert probe.prefs is created
+    assert created.key == config._PLUGIN_KEY
+    assert created.defaults == config.DEFAULTS
+
+
+def test_keyring_import_returns_the_calibre_module(monkeypatch):
+    fake_keyring = types.ModuleType("calibre.utils.keyring")
+    calibre_utils = types.ModuleType("calibre.utils")
+    calibre_utils.keyring = fake_keyring
+    monkeypatch.setitem(sys.modules, "calibre.utils", calibre_utils)
+    monkeypatch.setitem(sys.modules, "calibre.utils.keyring", fake_keyring)
+
+    assert config._keyring() is fake_keyring
+
+
+def test_refresh_token_uses_json_when_keyring_read_raises(monkeypatch, prefs_backend):
+    class BrokenKeyring:
+        def __init__(self):
+            self.prefs = self
+
+        def get(self, _key, _default=None):
+            raise RuntimeError("keyring locked")
+
+    prefs_backend.set("refresh_token", "fallback")
+    monkeypatch.setattr(config, "_keyring", lambda: BrokenKeyring())
+
+    assert config.get_refresh_token() == "fallback"

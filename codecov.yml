@@ -11,7 +11,8 @@
 # lines are not fully covered cannot merge. `codecov/project` is not required:
 # Codecov only posts it when it has a base report to compare against.
 #
-# `fail_under = 90` in pyproject.toml is the independent local/CI floor.
+# `fail_under = 100` in pyproject.toml independently requires full local/CI
+# coverage.
 coverage:
   precision: 2
   round: down

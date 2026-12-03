@@ -59,7 +59,7 @@ jobs:
           files: ./coverage.xml
           flags: unittests
           # A missing/invalid upload must not block the test job; coverage is
-          # still enforced locally by the `fail_under = 90` floor above.
+          # still enforced locally by the `fail_under = 100` floor above.
           fail_ci_if_error: false
           token: ${{ secrets.CODECOV_TOKEN }}
           use_oidc: ${{ secrets.CODECOV_TOKEN == '' }}

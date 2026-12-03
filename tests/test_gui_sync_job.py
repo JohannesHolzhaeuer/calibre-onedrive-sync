@@ -280,6 +280,33 @@ def test_apply_job_ignores_a_broken_progress_callback():
     assert done == [job]
 
 
+def test_apply_job_forwards_engine_errors_to_the_log():
+    engine = FakeReviewEngine()
+    errors = ["import.epub: download failed", "export.pdf: quota exceeded"]
+    engine.apply_plan = lambda *_args: SyncResult(imported=1, errors=list(errors))
+    logged = []
+    job = ApplyJob(
+        engine,
+        engine.plan,
+        [],
+        lambda _path: 1,
+        lambda _link: None,
+        lambda _job: None,
+        description="Apply",
+    )
+
+    # Drive the worker entry point with a recording log, as calibre would.
+    result = job.func(
+        *job.args,
+        notifications=types.SimpleNamespace(put=lambda item: None),
+        abort=job.abort,
+        log=logged.append,
+    )
+
+    assert result.errors == errors
+    assert logged[-2:] == errors
+
+
 def test_scan_job_forwards_the_live_plan_callback():
     engine = FakeReviewEngine()
     plans = []

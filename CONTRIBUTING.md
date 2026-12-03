@@ -165,7 +165,7 @@ Every change to this repo goes through the automated gates; `dist/` is
 - **Single place the version lives**: `pyproject.toml` (`[project].version`) is
   the release-please source of truth; `src/common/version.py` is the runtime
   mirror. Run `python build/sync_version.py --check` in CI.
-- **Coverage is a merge gate.** `fail_under = 90` in `pyproject.toml` is the
-  local/CI floor; Codecov enforces `target: auto` with a 0 % threshold for the
-  project and patch. Add a `CODECOV_TOKEN` secret for reliable uploads (public
-  repositories can also use tokenless uploads).
+- **Coverage is a merge gate.** `fail_under = 100` in `pyproject.toml` requires
+  full statement coverage locally and in CI; Codecov enforces `target: auto`
+  with a 0 % threshold for the project and patch. Add a `CODECOV_TOKEN` secret
+  for reliable uploads (public repositories can also use tokenless uploads).

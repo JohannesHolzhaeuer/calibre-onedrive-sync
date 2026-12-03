@@ -140,15 +140,15 @@ pip install -e ".[dev]"
 ruff check src tests build build.py
 ruff format --check src tests build build.py
 pytest
-pytest --cov --cov-report=term-missing   # optional: coverage locally
+pytest --cov --cov-report=term-missing   # required: 100 % statement coverage
 ```
 
 `tests/conftest.py` registers `src/` as the `onedrive_sync` package and injects
 headless calibre/Qt stand-ins so the GUI modules can be imported and tested
 without calibre installed. CI additionally uploads `coverage.xml` to Codecov.
 
-Coverage is a merge gate: `[tool.coverage.report].fail_under = 90` makes
-`pytest --cov` fail below 90 %, `codecov.yml` requires no decrease vs. the
+Coverage is a merge gate: `[tool.coverage.report].fail_under = 100` makes
+`pytest --cov` fail below 100 %, `codecov.yml` requires no decrease vs. the
 base branch (project) plus coverage of new lines (patch), and the
 `main-protection` ruleset makes **`codecov/patch` a required status check** — a
 PR that does not cover its own changed lines at 100 % cannot merge

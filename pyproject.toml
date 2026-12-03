@@ -32,9 +32,9 @@ relative_files = true
 [tool.coverage.report]
 show_missing = true
 skip_covered = true
-# Hard floor for CI: a change that drops total statement coverage below this
-# fails `pytest --cov` (and therefore the test job).
-fail_under = 90
+# Every executable line must be covered; a lower total fails `pytest --cov`
+# (and therefore the CI test job).
+fail_under = 100
 exclude_lines = [
     "pragma: no cover",
     "if TYPE_CHECKING:",
