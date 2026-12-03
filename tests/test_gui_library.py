@@ -8,6 +8,7 @@ import types
 
 import pytest
 
+from onedrive_sync.gui import library as library_module
 from onedrive_sync.gui.library import (
     CalibreLibrary,
     add_book_to_library,
@@ -273,6 +274,49 @@ def test_library_stat_failure(monkeypatch, tmp_path):
     assert library.format_file(1, "epub") is None
 
 
+def test_library_format_file_tolerates_a_stat_error(monkeypatch, tmp_path):
+    gui = FakeGui()
+    path = tmp_path / "book.epub"
+    path.write_bytes(b"book")
+    gui.current_db.new_api.paths = {(1, "epub"): str(path)}
+    library = CalibreLibrary(gui)
+
+    def broken_stat(_path):
+        raise OSError("file disappeared")
+
+    # The isfile guard would otherwise answer False before ``os.stat`` runs.
+    monkeypatch.setattr(library_module.os, "stat", broken_stat)
+    monkeypatch.setattr(library_module.os.path, "isfile", lambda _path: True)
+
+    assert library.format_file(1, "epub") is None
+
+
+def test_library_fields_fall_back_when_calibre_raises():
+    gui = FakeGui()
+
+    def broken_field(*_args, **_kwargs):
+        raise RuntimeError("older calibre API")
+
+    gui.current_db.new_api.field_for = broken_field
+    library = CalibreLibrary(gui)
+
+    assert library.formats(1) == []
+    assert library.identifiers(1) == {}
+
+
+def test_library_format_file_ignores_legacy_db_errors():
+    gui = FakeGui()
+    gui.current_db.new_api.format_abspath = None
+
+    def broken_legacy(*_args, **_kwargs):
+        raise RuntimeError("legacy db gone")
+
+    gui.current_db.format = broken_legacy
+    library = CalibreLibrary(gui)
+
+    assert library.format_file(1, "epub") is None
+
+
 def install_metadata_shim(monkeypatch):
     module = types.ModuleType("calibre.ebooks.metadata.meta")
     module.get_metadata = lambda stream, fmt: {
@@ -401,6 +445,42 @@ def test_refresh_falls_back_when_incremental_fails(monkeypatch, tmp_path):
     path.write_bytes(b"book")
     add_book_to_library(gui, str(path))
     assert gui._model.refreshed == 1
+
+
+def test_add_book_survives_when_both_view_refreshes_fail(monkeypatch, tmp_path):
+    install_metadata_shim(monkeypatch)
+    gui = FakeGui()
+    gui._model.db.data.raise_added = True
+
+    def broken_refresh():
+        raise RuntimeError("view model gone")
+
+    gui._model.refresh = broken_refresh
+    path = tmp_path / "book.epub"
+    path.write_bytes(b"book")
+
+    # A dead library view is cosmetic: the book is still in the library.
+    assert add_book_to_library(gui, str(path)) == 7
+
+
+def test_add_book_keeps_going_after_one_broken_optional_refresh(monkeypatch, tmp_path):
+    class BrokenTagsGui(FakeGui):
+        @property
+        def tags_view(self):
+            def recount():
+                raise RuntimeError("tags view gone")
+
+            return types.SimpleNamespace(recount=recount)
+
+    install_metadata_shim(monkeypatch)
+    gui = BrokenTagsGui()
+    path = tmp_path / "book.epub"
+    path.write_bytes(b"book")
+
+    assert add_book_to_library(gui, str(path)) == 7
+    # The later optional refreshes still ran.
+    assert gui.covers_refreshed == 1
+    assert gui.selected == [7]
 
 
 def test_clear_identifier_removes_the_key_from_every_book():

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import sys
+import types
+
 import pytest
 
 from onedrive_sync.common.models import BookLink, ExportRecord
@@ -74,6 +78,33 @@ def test_default_state_path_uses_env(monkeypatch, tmp_path):
     monkeypatch.setenv("CALIBRE_CONFIG_DIRECTORY", str(tmp_path))
     expected = tmp_path / "plugins" / "onedrive_sync" / "state.sqlite"
     assert default_state_path() == str(expected)
+
+
+def test_default_state_path_reads_calibre_config_dir(monkeypatch, tmp_path):
+    monkeypatch.delenv("CALIBRE_CONFIG_DIRECTORY", raising=False)
+    calibre_config = types.ModuleType("calibre.utils.config")
+    calibre_config.config_dir = tmp_path / "calibre"
+    calibre_utils = types.ModuleType("calibre.utils")
+    calibre_utils.config = calibre_config
+    monkeypatch.setitem(sys.modules, "calibre.utils", calibre_utils)
+    monkeypatch.setitem(sys.modules, "calibre.utils.config", calibre_config)
+
+    expected = tmp_path / "calibre" / "plugins" / "onedrive_sync" / "state.sqlite"
+    assert default_state_path() == str(expected)
+
+
+def test_default_state_path_falls_back_to_the_home_directory(monkeypatch):
+    monkeypatch.delenv("CALIBRE_CONFIG_DIRECTORY", raising=False)
+    # A config module without config_dir makes the calibre import fail.
+    monkeypatch.setitem(sys.modules, "calibre.utils", types.ModuleType("calibre.utils"))
+    monkeypatch.setitem(
+        sys.modules, "calibre.utils.config", types.ModuleType("calibre.utils.config")
+    )
+
+    expected = os.path.join(
+        os.path.expanduser("~"), ".config", "calibre", "plugins", "onedrive_sync", "state.sqlite"
+    )
+    assert default_state_path() == expected
 
 
 def test_scoped_state_paths_isolate_libraries_and_destinations(monkeypatch, tmp_path):

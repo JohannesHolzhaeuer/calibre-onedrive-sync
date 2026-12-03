@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from qt.core import QDialog
+from qt.core import QDialog, Qt, QTreeWidgetItem
 
 from onedrive_sync.common.models import DriveInfo, FolderRef, RemoteItem
 from onedrive_sync.gui import folder_picker
@@ -154,6 +154,108 @@ def test_dialog_reject():
     dialog = FolderPickerDialog(FakeGraph())
     dialog.reject()
     assert dialog._result == QDialog.DialogCode.Rejected
+
+
+def test_load_children_without_a_drive_does_nothing():
+    dialog = FolderPickerDialog(FakeGraph())
+    item = QTreeWidgetItem(["Root"])
+
+    dialog._load_children(item, None)
+
+    assert dialog._thread is None
+    assert dialog._loading == set()
+    assert item.childCount() == 0
+
+
+def test_load_children_ignores_duplicate_requests():
+    dialog = FolderPickerDialog(FakeGraph())
+    dialog.start()
+    dialog._thread.run()
+    root = dialog.tree.topLevelItem(0)
+    loading_worker = dialog._thread
+    assert "root" in dialog._loading
+
+    # Already loading: a second expansion must not start another worker.
+    dialog._load_children(root, None)
+    assert dialog._thread is loading_worker
+
+    dialog._thread.run()
+    assert "root" in dialog._loaded
+    assert dialog._loading == set()
+
+    # Already loaded: later expansions reuse the children in the tree.
+    dialog._load_children(root, None)
+    assert dialog._thread is loading_worker
+    assert root.child(0).text(0) == "Books"
+
+
+def test_children_payload_must_be_a_mapping():
+    dialog = FolderPickerDialog(FakeGraph())
+    dialog.start()
+    dialog._thread.run()
+    root = dialog.tree.topLevelItem(0)
+    before = root.childCount()
+
+    dialog._on_children_loaded(root, ["not", "a", "payload"])
+
+    assert root.childCount() == before
+    assert root.child(0).text(0) == "Loading…"
+
+
+def test_children_payload_requires_a_folder_ref_parent():
+    dialog = FolderPickerDialog(FakeGraph())
+    item = QTreeWidgetItem(["Bare"])
+
+    dialog._on_children_loaded(item, {"children": []})
+
+    assert item.childCount() == 0
+
+
+def test_children_from_another_drive_are_skipped():
+    dialog = FolderPickerDialog(FakeGraph())
+    dialog.start()
+    dialog._thread.run()
+    root = dialog.tree.topLevelItem(0)
+
+    dialog._on_children_loaded(
+        root,
+        {
+            "root": RemoteItem("root", "OneDrive", "drive", is_folder=True),
+            "children": [
+                RemoteItem("other", "Elsewhere", "other-drive", is_folder=True),
+                RemoteItem("mine", "Mine", "drive", is_folder=True),
+            ],
+        },
+    )
+
+    # Only the child that belongs to the selected drive is listed.
+    assert root.childCount() == 1
+    assert root.child(0).text(0) == "Mine"
+
+
+def test_current_folder_without_a_selection():
+    dialog = FolderPickerDialog(FakeGraph())
+
+    assert dialog.tree.currentItem() is None
+    assert dialog._current_folder() is None
+
+
+def test_select_current_requires_a_folder_with_an_item_id():
+    dialog = FolderPickerDialog(FakeGraph())
+
+    # No current tree item at all.
+    dialog._select_current()
+    assert dialog.selected is None
+    assert dialog._result != QDialog.DialogCode.Accepted
+
+    # A current item whose payload is a folder without an item id.
+    root_item = QTreeWidgetItem(["Drive root"])
+    root_item.setData(0, Qt.ItemDataRole.UserRole, FolderRef("drive", "", "OneDrive", "/"))
+    dialog.tree.addTopLevelItem(root_item)
+    dialog.tree.setCurrentItem(root_item)
+    dialog._select_current()
+    assert dialog.selected is None
+    assert dialog._result != QDialog.DialogCode.Accepted
 
 
 class FakeDialog:

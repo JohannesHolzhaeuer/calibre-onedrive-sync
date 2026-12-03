@@ -2993,3 +2993,88 @@ def test_write_index_from_state_without_usable_links_writes_nothing(tmp_path):
     assert engine._write_index_from_state() is None
     assert graph.uploaded == []
     state.close()
+
+
+# -- internal transfer helpers ----------------------------------------------
+
+
+def test_download_falls_back_to_an_item_based_name(tmp_path):
+    graph = FakeGraph()
+    engine, state = make_engine(
+        tmp_path, graph, FakeLibrary(), Settings(drive_id="drive", folder_id="folder")
+    )
+
+    with tempfile.TemporaryDirectory(dir=tmp_path) as directory:
+        path = engine._download(remote("d", "..."), directory)
+
+    assert os.path.basename(path) == "book-d.bin"
+    state.close()
+
+
+def test_download_reports_a_missing_downloaded_file(tmp_path):
+    class NoFileGraph(FakeGraph):
+        def download(self, drive_id, item_id, dest, **kwargs):
+            self.downloaded.append((drive_id, item_id, dest))
+
+    graph = NoFileGraph()
+    engine, state = make_engine(
+        tmp_path, graph, FakeLibrary(), Settings(drive_id="drive", folder_id="folder")
+    )
+
+    with tempfile.TemporaryDirectory(dir=tmp_path) as directory:
+        with pytest.raises(SyncError, match="Download produced no file"):
+            engine._download(remote("d", "book.epub"), directory)
+
+    state.close()
+
+
+def test_upload_falls_back_when_the_previous_item_is_gone(tmp_path):
+    graph = FakeGraph()
+    engine, state = make_engine(
+        tmp_path, graph, FakeLibrary(), Settings(drive_id="drive", folder_id="folder")
+    )
+    path = tmp_path / "book.epub"
+    path.write_bytes(b"book")
+    graph.upload_errors = [GraphError(404, "gone")]
+
+    uploaded = engine._upload_with_fallback("drive", "folder", "book.epub", str(path), "old")
+
+    assert [(call[2], call[4]) for call in graph.uploaded] == [
+        ("book.epub", "old"),
+        ("book.epub", ""),
+    ]
+    assert uploaded.name == "book.epub"
+    state.close()
+
+
+def test_upload_rethrows_a_non_404_error_of_the_previous_item(tmp_path):
+    graph = FakeGraph()
+    engine, state = make_engine(
+        tmp_path, graph, FakeLibrary(), Settings(drive_id="drive", folder_id="folder")
+    )
+    path = tmp_path / "book.epub"
+    path.write_bytes(b"book")
+    graph.upload_errors = [GraphError(500, "boom")]
+
+    with pytest.raises(GraphError, match="boom"):
+        engine._upload_with_fallback("drive", "folder", "book.epub", str(path), "old")
+
+    assert len(graph.uploaded) == 1
+    state.close()
+
+
+def test_a_failing_abort_hook_counts_as_not_cancelled(tmp_path):
+    def broken_abort():
+        raise RuntimeError("abort hook failed")
+
+    graph = FakeGraph()
+    engine, state = make_engine(
+        tmp_path,
+        graph,
+        FakeLibrary(),
+        Settings(drive_id="drive", folder_id="folder"),
+        should_abort=broken_abort,
+    )
+
+    assert engine._aborted() is False
+    state.close()
