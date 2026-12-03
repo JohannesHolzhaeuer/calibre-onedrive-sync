@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0](https://github.com/JohannesHolzhaeuer/calibre-onedrive-sync/compare/v0.8.0...v0.9.0) (2026-12-03)
+
+
+### Features
+
+* add change-aware OneDrive synchronization ([6b18f2c](https://github.com/JohannesHolzhaeuer/calibre-onedrive-sync/commit/6b18f2cc413a968e48d517c82bd510b02ad0ead8))
+
+
+### Tests
+
+* enforce full statement coverage ([#43](https://github.com/JohannesHolzhaeuer/calibre-onedrive-sync/issues/43)) ([06aa217](https://github.com/JohannesHolzhaeuer/calibre-onedrive-sync/commit/06aa2173dd810ca6428c698fdd897ff1add7bfac))
+
 ## [0.8.0](https://github.com/JohannesHolzhaeuer/calibre-onedrive-sync/compare/v0.7.0...v0.8.0) (2026-11-22)
 
 
