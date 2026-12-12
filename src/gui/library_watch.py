@@ -29,7 +29,8 @@ BOOK_CREATED = "book_created"
 
 def event_name(event_type) -> str:
     """The name of a calibre event, whether it arrives as enum or as string."""
-    return str(getattr(event_type, "name", event_type) or "")
+    name = getattr(event_type, "name", event_type)
+    return str(name) if name else ""
 
 
 class LibraryWatcher(QObject):

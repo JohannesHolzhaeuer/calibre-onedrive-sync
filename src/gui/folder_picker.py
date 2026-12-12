@@ -122,12 +122,14 @@ class FolderPickerDialog(QDialog):
         worker.start()
 
     def _on_drives_loaded(self, drives) -> None:
-        available = list(drives or [])
+        available = list(drives) if drives else []
         if not available:
             self._on_error(_("The OneDrive drive is not available for this account."))
             return
         self._drive = available[0]
-        name = self._drive.name or _("OneDrive")
+        name = self._drive.name
+        if not name:
+            name = _("OneDrive")
         if self._drive.owner:
             name = f"{name} - {self._drive.owner}"
         self.summary.setText(name)
@@ -165,7 +167,7 @@ class FolderPickerDialog(QDialog):
     def _load_children(self, item: QTreeWidgetItem, folder_id: str | None) -> None:
         if self._drive is None:
             return
-        key = folder_id or "root"
+        key = folder_id if folder_id else "root"
         if key in self._loaded or key in self._loading:
             return
         self._loading.add(key)
@@ -185,10 +187,13 @@ class FolderPickerDialog(QDialog):
         load_key = "root" if isinstance(payload.get("root"), RemoteItem) else parent.item_id
         root = payload.get("root")
         if isinstance(root, RemoteItem):
+            name = root.name
+            if not name:
+                name = parent.name
             parent = FolderRef(
                 drive_id=parent.drive_id,
                 item_id=root.id,
-                name=root.name or parent.name,
+                name=name,
                 path="/",
             )
             item.setData(0, Qt.ItemDataRole.UserRole, parent)
@@ -197,7 +202,8 @@ class FolderPickerDialog(QDialog):
         self._loading.discard(load_key)
         self._loaded.add(parent.item_id)
         self._clear_children(item)
-        for child in payload.get("children") or []:
+        children = payload.get("children")
+        for child in children if children else []:
             if not isinstance(child, RemoteItem) or not child.is_folder or child.deleted:
                 continue
             if child.drive_id and child.drive_id != self._drive.id:

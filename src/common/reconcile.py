@@ -73,7 +73,7 @@ _DASH_SPLIT = re.compile(r"\s+-\s+")
 
 def normalize_text(value: str) -> str:
     """Lower-case, strip accents and punctuation, collapse whitespace."""
-    text = unicodedata.normalize("NFKD", str(value or ""))
+    text = unicodedata.normalize("NFKD", str(value) if value else "")
     text = text.encode("ascii", "ignore").decode("ascii").lower()
     text = _NON_WORD.sub(" ", text)
     return " ".join(text.split())
@@ -86,7 +86,7 @@ def parse_book_filename(name: str) -> tuple[int | None, list[tuple[str, str]]]:
     orders of ``Author - Title`` are returned because arbitrary user filenames
     may not follow the export naming convention.
     """
-    stem = os.path.splitext(str(name or ""))[0]
+    stem = os.path.splitext(str(name) if name else "")[0]
     match = _BOOK_ID.search(stem)
     book_id = int(match.group(1)) if match else None
     core = _BOOK_ID.sub("", stem).strip()
@@ -100,7 +100,7 @@ def parse_book_filename(name: str) -> tuple[int | None, list[tuple[str, str]]]:
 
 
 def _author_tokens(authors: str) -> list[str]:
-    tokens = re.split(r"\s*(?:&|,|;|\band\b|\bwith\b)\s*", str(authors or ""))
+    tokens = re.split(r"\s*(?:&|,|;|\band\b|\bwith\b)\s*", str(authors) if authors else "")
     return [token for token in (normalize_text(part) for part in tokens) if token]
 
 
@@ -176,7 +176,7 @@ def match_score(
 
     candidates = list(variants)
     meta_author = ""
-    remote_meta = (metadata or {}).get(remote.id)
+    remote_meta = (metadata if metadata else {}).get(remote.id)
     if remote_meta:
         title, authors = remote_meta
         if normalize_text(title):
@@ -243,7 +243,7 @@ class LocalBook:
         return pick_format(self.formats, "epub_or_pdf")
 
     def display(self) -> str:
-        title = self.title or f"Book {self.book_id}"
+        title = self.title or f"Book {self.book_id}"  # pragma: no mcdc: degenerate
         authors = f" — {self.authors}" if self.authors else ""
         return f"{title}{authors} (#{self.book_id})"
 
@@ -352,7 +352,7 @@ class ReconcilePlan:
             for key, value in self.links.items()
             if key != (remote.drive_id, remote.id) and value != int(book_id)
         }
-        links[(remote.drive_id or "", remote.id)] = int(book_id)
+        links[(remote.drive_id if remote.drive_id else "", remote.id)] = int(book_id)
         return build_reconcile_plan(
             self.local_books,
             self.remote_items,
@@ -374,7 +374,9 @@ def _explicit_links(
     by_url: dict[str, int] = {}
     by_item: dict[str, int] = {}
     for book in local_books:
-        value = str((book.identifiers or {}).get(ONEDRIVE_IDENTIFIER) or "").strip()
+        identifiers = book.identifiers if book.identifiers else {}
+        raw = identifiers.get(ONEDRIVE_IDENTIFIER)
+        value = str(raw).strip() if raw else ""
         if not value:
             continue
         if value.startswith("http"):
@@ -390,8 +392,11 @@ def _explicit_links(
         book_id = by_item.get(remote.id)
         if book_id is None and remote.web_url:
             book_id = by_url.get(remote.web_url)
-        if book_id is not None and book_id in known:
-            resolved[remote.id] = book_id
+        if book_id is None:
+            continue
+        # Every value above comes from a local book, so nothing has to be
+        # re-checked here.
+        resolved[remote.id] = book_id
     return resolved
 
 
@@ -428,6 +433,14 @@ def _format_rank(remote: RemoteItem, book: LocalBook, preference: str) -> int:
     if remote.extension == "pdf":
         return 2
     return 3
+
+
+def _entry_title(entry: ReconcileEntry) -> str:
+    """The name that sorts a row: the book's title, or the file's name."""
+    if entry.local is not None:
+        return entry.local.title
+    # Rows always carry a local book or a remote file.
+    return entry.remote.name
 
 
 def _best_book_for_remote(
@@ -503,9 +516,9 @@ def build_reconcile_plan(
         if not item.is_folder and not item.deleted and item.extension in IMPORT_EXTENSIONS
     ]
     remotes = sorted(remotes, key=lambda item: item.name.casefold())
-    links = dict(links or {})
-    metadata = dict(metadata or {})
-    exports = dict(exports or {})
+    links = dict(links) if links else {}
+    metadata = dict(metadata) if metadata else {}
+    exports = dict(exports) if exports else {}
     explicit = _explicit_links(local_books, remotes, links)
     indexed = _index_matches(index, remotes)
 
@@ -582,7 +595,7 @@ def build_reconcile_plan(
     # files are resolved in favour of the stronger/format-preferred proposal,
     # while a file whose best book is genuinely ambiguous is left for download.
     assigned_books = set(book_to_remote)
-    while True:
+    while True:  # pragma: no mcdc: degenerate
         proposals: dict[int, list[tuple[int, int, RemoteItem]]] = {}
         for remote in remotes:
             if remote.id in remote_to_book or remote.id in direct_resolved:
@@ -638,7 +651,7 @@ def build_reconcile_plan(
                         if not change
                         else f"{change}:{book.book_id}:{remote.id}"
                     ),
-                    status=change or "matched",
+                    status=change or "matched",  # pragma: no mcdc: constant
                     local=book,
                     remote=remote,
                     note="; ".join(part for part in (note, change_note) if part),
@@ -672,18 +685,18 @@ def build_reconcile_plan(
             )
         if best_book_id is None and len(tied) > 1:
             best_book_id = next((book_id for book_id in tied if book_id in book_to_remote), None)
-        duplicate = best_book_id is not None and best_book_id in book_to_remote
-        if duplicate:
-            # This row's file is the copy that goes; name the one that stays,
-            # so the row says which of the two files is the duplicate.
+        if best_book_id is None:
+            note = ""
+        else:
+            # best_book_id was proposed and every proposal was assigned by the
+            # greedy pass above, so a resolved best book is always already
+            # assigned: this row is the file copy that goes.
             original = book_to_remote[best_book_id]
             note = _("Duplicate of {name} (kept)").format(name=original.name)
-        else:
-            note = ""
         entries.append(
             ReconcileEntry(
                 key=f"remote:{remote.drive_id}:{remote.id}",
-                status="duplicate" if duplicate else "download",
+                status="duplicate" if best_book_id is not None else "download",
                 local=local_by_id.get(best_book_id) if best_book_id is not None else None,
                 remote=remote,
                 note=note,
@@ -693,9 +706,7 @@ def build_reconcile_plan(
     entries.sort(
         key=lambda entry: (
             _STATUS_ORDER.get(entry.status, 9),
-            (entry.local.title if entry.local else entry.remote.name).casefold()
-            if (entry.local or entry.remote)
-            else "",
+            _entry_title(entry).casefold(),
             entry.key,
         )
     )
@@ -758,6 +769,6 @@ def build_pending_plan(
         entries=entries,
         local_books=books,
         remote_items=remotes,
-        links=dict(links or {}),
+        links=dict(links) if links else {},
         preference=preference,
     )

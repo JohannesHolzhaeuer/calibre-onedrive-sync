@@ -479,3 +479,119 @@ def test_open_delegates_to_the_opener(monkeypatch):
     monkeypatch.setattr(http, "_opener", lambda: Opener())
     assert http._open("request", 30) == "response"
     assert calls == [("request", 30)]
+
+
+def test_urllib_request_forwards_headers(monkeypatch):
+    seen = {}
+
+    def open_request(request, timeout):
+        seen["request"] = request
+        return _Response(b"body")
+
+    monkeypatch.setattr(http, "_open", open_request)
+    response = http.urllib_request("GET", "https://example.test", headers={"Authorization": "t"})
+    assert response.status == 200
+    assert seen["request"].get_header("Authorization") == "t"
+
+
+def test_urllib_request_keeps_error_headers_when_none_exist(monkeypatch):
+    def raise_http_error(*_args, **_kwargs):
+        raise urllib.error.HTTPError(
+            "https://example.test", 429, "slow down", None, io.BytesIO(b"retry")
+        )
+
+    monkeypatch.setattr(http, "_open", raise_http_error)
+    with pytest.raises(HttpError) as exc:
+        http.urllib_request("GET", "https://example.test")
+    assert exc.value.headers == {}
+
+
+def test_a_transport_error_without_a_message_uses_the_type_name(monkeypatch):
+    class _EmptyMessageError(OSError):
+        def __str__(self) -> str:
+            return ""
+
+    def raise_bare_oserror(*_args, **_kwargs):
+        raise _EmptyMessageError()
+
+    monkeypatch.setattr(http, "_open", raise_bare_oserror)
+    with pytest.raises(HttpError) as exc:
+        http.urllib_request("GET", "https://example.test")
+    assert str(exc.value) == "HTTP 0: _EmptyMessageError"
+    assert exc.value.body == b"_EmptyMessageError"
+
+
+def test_a_bare_download_error_uses_the_type_name(monkeypatch, tmp_path):
+    class _EmptyMessageError(OSError):
+        def __str__(self) -> str:
+            return ""
+
+    def raise_bare_oserror(*_args, **_kwargs):
+        raise _EmptyMessageError()
+
+    monkeypatch.setattr(http, "_open", raise_bare_oserror)
+    with pytest.raises(HttpError) as exc:
+        http.urllib_download("https://example.test/book", str(tmp_path / "x"))
+    assert str(exc.value) == "HTTP 0: _EmptyMessageError"
+
+
+def test_urllib_download_forwards_headers(monkeypatch, tmp_path):
+    seen = {}
+
+    def open_request(request, timeout):
+        seen["request"] = request
+        return _Response(b"book")
+
+    monkeypatch.setattr(http, "_open", open_request)
+    dest = tmp_path / "book.epub"
+    http.urllib_download("https://example.test/book", str(dest), headers={"Range": "bytes=0-"})
+    assert seen["request"].get_header("Range") == "bytes=0-"
+    assert dest.read_bytes() == b"book"
+
+
+def test_urllib_download_maps_error_headers(monkeypatch, tmp_path):
+    def raise_http_error(*_args, **_kwargs):
+        raise urllib.error.HTTPError(
+            "https://example.test", 404, "missing", {"X-Test": "1"}, io.BytesIO(b"gone")
+        )
+
+    monkeypatch.setattr(http, "_open", raise_http_error)
+    with pytest.raises(HttpError) as exc:
+        http.urllib_download("https://example.test/book", str(tmp_path / "x"))
+    assert exc.value.headers["X-Test"] == "1"
+
+
+def test_a_redirect_finds_a_token_in_the_unredirected_headers():
+    # A request whose normal Authorization slot is empty still finds the token
+    # in the unredirected headers on a redirect.
+    request = urllib.request.Request(
+        "https://graph.microsoft.com/v1.0/content", headers={"Authorization": ""}
+    )
+    request.add_unredirected_header("Authorization", "token")
+    redirect = http._KeepMicrosoftAuth().redirect_request(
+        request,
+        None,
+        302,
+        "Found",
+        _location("https://a1b2.files.1drv.com/y4mX/book.epub"),
+        "https://a1b2.files.1drv.com/y4mX/book.epub",
+    )
+    assert redirect.get_header("Authorization") == "token"
+
+
+def test_a_positional_only_progress_parameter_is_not_a_streaming_downloader(tmp_path):
+    dest = tmp_path / "book.epub"
+    received = []
+
+    def legacy(url, path, on_progress=None, /, headers=None, timeout=0):
+        with open(path, "wb") as handle:
+            handle.write(b"payload")
+
+    download_file(
+        "https://example.test/book",
+        str(dest),
+        downloader=legacy,
+        on_progress=received.append,
+    )
+    assert dest.read_bytes() == b"payload"
+    assert received == [len(b"payload")]

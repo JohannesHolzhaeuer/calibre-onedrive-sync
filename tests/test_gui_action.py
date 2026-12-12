@@ -11,7 +11,13 @@ from qt.core import QDialog, QMessageBox
 from onedrive_sync.common.config import Settings
 from onedrive_sync.common.errors import CancelledError, GraphError
 from onedrive_sync.common.models import BookLink, FolderRef, RemoteItem, SyncResult
-from onedrive_sync.common.reconcile import LocalBook, build_pending_plan, build_reconcile_plan
+from onedrive_sync.common.reconcile import (
+    LocalBook,
+    ReconcileEntry,
+    ReconcilePlan,
+    build_pending_plan,
+    build_reconcile_plan,
+)
 from onedrive_sync.gui import action as action_mod
 from onedrive_sync.gui.action import OneDriveSyncInterfaceAction
 from onedrive_sync.gui.review_dialog import ReviewDialog
@@ -2545,3 +2551,413 @@ def test_shutting_down_stops_watching(monkeypatch):
     assert cache.removed
     assert not action._auto_queue
     assert action._auto_timer.isActive() is False
+
+
+# -- shutdown and library switches while a job owns the state -----------------
+
+
+def test_shutting_down_leaves_a_running_sync_state_alone(monkeypatch):
+    action = auto_action(monkeypatch)
+    state = FakeState()
+    action._state = state
+    job = auto_job(duration=None)
+    action._job = job
+
+    action.shutting_down()
+
+    # The running job's own completion callback releases the state.
+    assert state.closed == 0
+    action._job = None
+    action.shutting_down()
+
+
+def test_library_changed_keeps_the_state_while_a_job_runs(monkeypatch):
+    cache = FakeCache()
+    action = auto_action(monkeypatch, api=cache)
+    state = FakeState()
+    action._state = state
+    job = auto_job(duration=None)
+    action._job = job
+
+    action.library_changed(None)
+
+    # The running job is aborted, but its callback releases the old state.
+    assert state.closed == 0
+    assert job.abort.is_set()
+    action._job = None
+    action.shutting_down()
+
+
+def test_a_second_deferral_does_not_restart_the_watchdog(monkeypatch):
+    action = auto_action(monkeypatch)
+    action._auto_job = auto_job(duration=None)
+    action._auto_wait_timer.start()
+    calls = []
+
+    assert action._defer_until_auto_finishes(lambda: calls.append(1)) is True
+    assert calls == []
+    assert action._auto_wait_timer.isActive()
+    action._auto_wait_timer.stop()
+
+
+# -- flow helpers --------------------------------------------------------------
+
+
+def test_the_folder_label_takes_the_first_usable_part():
+    assert action_mod._folder_label("/Books", "Name", "id") == "/Books"
+    assert action_mod._folder_label("", "Name", "id") == "Name"
+    assert action_mod._folder_label("", "", "id") == "id"
+    assert action_mod._folder_label("", "", "") == ""
+
+
+def test_a_folder_without_a_drive_is_not_configured(monkeypatch):
+    action = make_action(monkeypatch)
+
+    assert action._configured_folder(Settings(client_id="c", drive_id="drive")) is None
+    assert action._configured_folder(Settings(client_id="c", folder_id="folder")) is None
+    folder = action._configured_folder(Settings(client_id="c", drive_id="d", folder_id="f"))
+    assert folder is not None and folder.drive_id == "d" and folder.item_id == "f"
+
+
+def test_folder_questions_without_a_window_just_use_calibre(monkeypatch):
+    action = review_action(monkeypatch)
+    asked = []
+    monkeypatch.setattr(action_mod.QMessageBox, "question", lambda *args: asked.append(args))
+    action._review_dialog = None
+
+    action._offer_folder_adoption()
+    action._offer_fresh_upload(action._engine.settings)
+
+    assert len(asked) == 2
+    assert asked[0][0] is action.gui
+    assert asked[1][0] is action.gui
+
+
+def test_folder_questions_belong_on_the_open_window(monkeypatch):
+    action = review_action(monkeypatch)
+    asked = []
+    monkeypatch.setattr(action_mod.QMessageBox, "question", lambda *args: asked.append(args))
+    action._review_dialog = dialog = ReviewDialog()
+
+    action._offer_folder_adoption()
+    action._offer_fresh_upload(action._engine.settings)
+
+    assert asked[0][0] is dialog
+    assert asked[1][0] is dialog
+
+
+def test_an_index_check_with_another_graph_error_is_not_a_missing_folder(monkeypatch):
+    action = review_action(monkeypatch)
+    action._job = index_job(None, failed=True, error=GraphError(500, "server hiccup"))
+
+    action._on_index_checked(action._job)
+
+    assert "server hiccup" in action.gui.status_bar.messages[-1]
+    assert action._state is None
+
+
+def test_an_index_check_failure_without_an_error_names_it_unknown(monkeypatch):
+    action = review_action(monkeypatch)
+    action._job = index_job(None, failed=True)
+
+    action._on_index_checked(action._job)
+
+    assert "Unknown error" in action.gui.status_bar.messages[-1]
+    assert action._state is None
+
+
+def test_a_configured_library_without_a_sign_in_still_asks(monkeypatch):
+    action = make_action(monkeypatch)
+    configured = Settings(client_id="c", drive_id="d", folder_id="f")
+    calls = []
+
+    def load():
+        calls.append(1)
+        return configured
+
+    monkeypatch.setattr(action_mod, "load_settings", load)
+    monkeypatch.setattr(action_mod, "is_configured", lambda settings: bool(settings.folder_id))
+    monkeypatch.setattr(action_mod, "get_refresh_token", lambda: "")
+    dialogs = []
+    monkeypatch.setattr(action, "open_config", lambda: dialogs.append(1) or True)
+
+    assert action._settings_for() is None
+    assert dialogs == [1]
+
+
+def test_rebinding_without_an_engine_leaves_the_new_state_in_place(monkeypatch, tmp_path):
+    action = make_action(monkeypatch)
+
+    class RecordingStateStore:
+        def __init__(self, path):
+            self.path = path
+            self.closed = 0
+
+        def close(self):
+            self.closed += 1
+
+    monkeypatch.setattr(action_mod, "StateStore", RecordingStateStore)
+    monkeypatch.setattr(
+        action_mod,
+        "default_state_path",
+        lambda **kwargs: str(tmp_path / f"{kwargs['folder_id']}.sqlite"),
+    )
+    old = RecordingStateStore("old.sqlite")
+    action._library_id = "library-a"
+    action._state = old
+    action._engine = None
+    settings = Settings(client_id="c", drive_id="d2", folder_id="f2")
+
+    assert action._rebind_destination(settings) is True
+
+    assert action._state.path == str(tmp_path / "f2.sqlite")
+    assert action._engine is None  # there is nothing to rebind
+    assert old.closed == 1
+
+
+# -- automatic upload of newly added books ------------------------------------
+
+
+def test_automatic_upload_stays_off_without_a_folder(monkeypatch):
+    action = auto_action(monkeypatch)
+    monkeypatch.setattr(action_mod, "load_settings", lambda: Settings(auto_upload_new_books=True))
+
+    assert action._auto_upload_enabled() is False
+
+
+def test_automatic_upload_stays_off_without_a_sign_in(monkeypatch):
+    action = auto_action(monkeypatch, token="")
+    monkeypatch.setattr(action_mod, "load_settings", lambda: auto_settings())
+
+    assert action._auto_upload_enabled() is False
+
+
+def test_a_watcher_from_another_library_is_ignored(monkeypatch):
+    action = auto_action(monkeypatch)
+    stale = types.SimpleNamespace()  # never the installed watcher
+
+    action._on_watcher_books(stale, [5])
+
+    assert not action._auto_queue
+
+
+def test_the_batch_waits_while_the_automatic_upload_runs(monkeypatch):
+    action = auto_action(monkeypatch)
+    started = auto_job_recorder(monkeypatch, action)
+    action._auto_queue.add(3)
+    action._auto_job = auto_job(duration=None)
+
+    try:
+        action._upload_new_books()
+
+        assert started == []
+        assert len(action._auto_queue) == 1
+        assert action._auto_timer.isActive()
+    finally:
+        action._auto_timer.stop()
+
+
+def test_a_pending_continuation_runs_instead_of_a_rescan(monkeypatch):
+    action = auto_action(monkeypatch)
+    started = []
+    monkeypatch.setattr(action, "_start_scan", lambda: started.append(1))
+    action._review_dialog = object()
+    action._engine = object()
+    pending_calls = []
+    action._after_auto = lambda: pending_calls.append(1)
+    action._auto_job = job = auto_job()
+
+    action._on_auto_upload_done(job)
+
+    assert started == []
+    assert pending_calls == [1]
+    assert action._after_auto is None
+
+
+def test_the_window_is_not_refreshed_without_an_engine(monkeypatch):
+    action = auto_action(monkeypatch)
+    started = []
+    monkeypatch.setattr(action, "_start_scan", lambda: started.append(1))
+    action._review_dialog = object()
+    action._engine = None
+    action._auto_job = job = auto_job()
+
+    action._on_auto_upload_done(job)
+
+    assert started == []
+
+
+def test_an_automatic_failure_without_an_error_is_reported_as_unknown(monkeypatch):
+    action = auto_action(monkeypatch)
+    job = auto_job(failed=True, exception="", result=None)
+    action._auto_job = job
+
+    action._on_auto_upload_done(job)
+
+    assert "Unknown error" in action.gui.status_bar.messages[-1]
+
+
+# -- callbacks and task flow ---------------------------------------------------
+
+
+def test_a_failed_scan_without_an_error_names_it_unknown(monkeypatch):
+    action = review_action(monkeypatch)
+    warnings = []
+    monkeypatch.setattr(action_mod.QMessageBox, "warning", lambda *args: warnings.append(args))
+    action._on_scan_done(types.SimpleNamespace(failed=True, exception=None))
+
+    assert "Unknown error" in warnings[0][2]
+    assert action._state is None
+
+
+def test_a_failed_task_without_an_error_is_reported_as_unknown(monkeypatch):
+    action = task_action(monkeypatch)
+    monkeypatch.setattr(action_mod.QMessageBox, "information", lambda *args: None)
+
+    run_task(action, failed=True)
+
+    assert "Unknown error" in action.gui.status_bar.messages[-1]
+
+
+def test_a_failed_apply_without_an_error_is_reported_as_unknown(monkeypatch):
+    action = task_action(monkeypatch)
+    monkeypatch.setattr(action_mod.QMessageBox, "information", lambda *args: None)
+    job = types.SimpleNamespace(failed=True, exception="", result=None)
+    action._job = job
+
+    action._on_job_done(job)
+
+    assert "Unknown error" in action.gui.status_bar.messages[-1]
+
+
+def test_a_custom_task_status_is_shown(monkeypatch):
+    action = make_action(monkeypatch)
+    shown = []
+    monkeypatch.setattr(action_mod, "start_task_job", lambda *_args, **_kwargs: "job")
+    monkeypatch.setattr(action, "_show_status", lambda message: shown.append(message))
+
+    action._start_task("upload_all", "Uploading right now…")
+
+    assert shown == ["Uploading right now…"]
+
+
+def test_closing_the_window_without_a_plan_shows_no_summary(monkeypatch):
+    action = review_action(monkeypatch)
+    dialog = ReviewDialog()
+    action._review_dialog = dialog
+    action._scan_plan = None
+    action._scan_finished = True
+    before = list(action.gui.status_bar.messages)
+
+    action._finish_review(dialog, True)
+
+    assert action.gui.status_bar.messages == before
+    assert action._state is None
+
+
+def test_an_unknown_bulk_action_starts_nothing(monkeypatch):
+    action = review_action(monkeypatch)
+    started = []
+    monkeypatch.setattr(action, "_start_task", lambda _task: started.append(1))
+
+    action._on_bulk_request("bogus")
+
+    assert started == []
+
+
+def test_a_cancelled_clear_backup_keeps_the_identifiers(monkeypatch):
+    action = task_action(monkeypatch, "clear_backup")
+    action._next_task = "upload_all"
+    library = action._library
+    started = []
+    monkeypatch.setattr(action, "_start_task", lambda _task: started.append(1))
+    monkeypatch.setattr(action_mod.QMessageBox, "information", lambda *args: None)
+
+    run_task(action, result=SyncResult(cancelled=True))
+
+    assert library.cleared == 0
+    assert started == []
+
+
+def test_the_identifiers_survive_when_the_library_is_gone(monkeypatch):
+    action = task_action(monkeypatch, "clear_backup")
+    action._library = None
+    monkeypatch.setattr(action_mod.QMessageBox, "information", lambda *args: None)
+
+    run_task(action, result=SyncResult(deleted=4))
+
+    # A missing library cannot be swept; the summary is still reported.
+    assert action._state is None
+
+
+def test_plan_links_only_persist_fully_matched_entries(monkeypatch):
+    action = review_action(monkeypatch)
+    matched = ReconcileEntry(
+        key="book:1",
+        status="matched",
+        local=LocalBook(book_id=1, title="T"),
+        remote=RemoteItem(id="r", name="n", drive_id="drive"),
+    )
+    without_local = ReconcileEntry(key="book:2", status="matched", remote=matched.remote)
+    without_remote = ReconcileEntry(
+        key="book:3", status="matched", local=LocalBook(book_id=3, title="T3")
+    )
+    upload = ReconcileEntry(key="book:4", status="upload", local=LocalBook(book_id=4, title="T4"))
+
+    action._persist_plan_links(
+        ReconcilePlan(entries=[matched, without_local, without_remote, upload])
+    )
+
+    assert [link.book_id for link in action._state.links] == [1]
+    assert action._library.identifiers == [(1, "onedrive", "r")]
+
+
+def test_plan_links_survive_a_missing_state(monkeypatch):
+    action = review_action(monkeypatch)
+    matched = ReconcileEntry(
+        key="book:1",
+        status="matched",
+        local=LocalBook(book_id=1, title="T"),
+        remote=RemoteItem(id="r", name="n", drive_id="drive"),
+    )
+    action._state = None
+
+    action._persist_plan_links(ReconcilePlan(entries=[matched]))
+
+    assert action._library.identifiers == [(1, "onedrive", "r")]
+
+
+def test_store_link_falls_back_to_an_empty_value(monkeypatch):
+    action = make_action(monkeypatch)
+    library = FakeLibrary()
+    action._library = library
+
+    action._store_link(BookLink(4, "drive", ""))
+
+    assert library.identifiers == [(4, "onedrive", "")]
+
+
+def test_the_engine_links_books_through_the_captured_library(monkeypatch, tmp_path):
+    action = make_action(monkeypatch)
+    state_path = str(tmp_path / "state.sqlite")
+    monkeypatch.setattr(action_mod, "configure_logging", lambda _debug: None)
+    monkeypatch.setattr(action_mod, "default_state_path", lambda **_kwargs: state_path)
+    calls = []
+
+    class RecordingApi:
+        def set_identifiers(self, book_id, identifiers):
+            calls.append((book_id, dict(identifiers)))
+
+    action.gui.current_db.new_api = RecordingApi()
+
+    _state, _library, linker, _engine = action._build_engine(Settings(client_id="client"))
+
+    linker(BookLink(1, "drive", "item", web_url="https://onedrive.test/1"))
+    linker(BookLink(2, "drive", "item-2"))
+    linker(BookLink(3, "drive", ""))
+
+    assert calls == [
+        (1, {"onedrive": "https://onedrive.test/1"}),
+        (2, {"onedrive": "item-2"}),
+        (3, {}),  # nothing left to link: the identifier is dropped
+    ]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import types
+from dataclasses import dataclass
 from pathlib import Path
 
 from onedrive_sync.common import config
@@ -257,7 +258,10 @@ def test_import_bootstrap_registers_defaults_with_jsonconfig(monkeypatch):
 
     # Execute the real source in a throwaway namespace instead of reloading the
     # imported module: the latter would recreate the shared Settings type.
-    source_path = config.__file__
+    # The path is derived from the repo layout, not ``config.__file__``: the
+    # MC/DC instrumenting loader (``pytest --mcdc``) builds module specs without
+    # an origin, so instrumented modules carry no ``__file__``.
+    source_path = str(Path(__file__).resolve().parents[1] / "src" / "common" / "config.py")
     source = Path(source_path).read_text(encoding="utf-8")
     probe_name = "onedrive_sync.common._config_import_probe"
     probe = types.ModuleType(probe_name)
@@ -294,3 +298,48 @@ def test_refresh_token_uses_json_when_keyring_read_raises(monkeypatch, prefs_bac
     monkeypatch.setattr(config, "_keyring", lambda: BrokenKeyring())
 
     assert config.get_refresh_token() == "fallback"
+
+
+def test_make_prefs_builds_a_store_when_calibre_is_present(monkeypatch):
+    """``_make_prefs`` wires every default into a real JSONConfig store."""
+
+    class FakeJSONConfig:
+        def __init__(self, *args) -> None:
+            self.defaults: dict = {}
+
+    monkeypatch.setattr(config, "JSONConfig", FakeJSONConfig)
+
+    store = config._make_prefs()
+    assert isinstance(store, FakeJSONConfig)
+    assert store.defaults["client_id"] == config.DEFAULT_CLIENT_ID
+
+
+def test_from_dict_passes_through_non_scalar_field_values():
+    """A field whose default is not bool/int/str keeps the raw value."""
+
+    @dataclass
+    class _WithList(Settings):
+        extra: list[int] | None = None
+
+    loaded = _WithList.from_dict({"extra": [1, 2]})
+    assert loaded.extra == [1, 2]
+    assert loaded.client_id == config.DEFAULT_CLIENT_ID
+
+
+def test_load_settings_ignores_a_profile_that_is_not_a_mapping(prefs_backend):
+    prefs_backend.set(config._LIBRARY_PROFILES_KEY, {"library-a": "not-a-mapping"})
+    try:
+        config.activate_library("library-a")
+        settings = config.load_settings()
+        assert settings.drive_id == ""
+        assert settings.folder_id == ""
+    finally:
+        config.activate_library("")
+
+
+def test_is_configured_requires_every_part(prefs_backend):
+    assert config.is_configured() is False
+    assert config.is_configured(Settings(client_id="", drive_id="d", folder_id="f")) is False
+    assert config.is_configured(Settings(client_id="c", drive_id="", folder_id="f")) is False
+    assert config.is_configured(Settings(client_id="c", drive_id="d", folder_id="")) is False
+    assert config.is_configured(Settings(client_id="c", drive_id="d", folder_id="f")) is True

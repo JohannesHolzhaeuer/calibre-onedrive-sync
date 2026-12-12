@@ -64,6 +64,13 @@ def _location(engine: SyncEngine) -> str:
     return engine.settings.folder_path or engine.settings.folder_id
 
 
+def _title(description: str | None, fallback: str) -> str:
+    """The job panel title: the caller's wording or the class default."""
+    if not description:
+        return fallback
+    return description
+
+
 class OneDriveJob(ThreadedJob):
     """Killable threaded job that reports whether its worker is still running."""
 
@@ -110,7 +117,7 @@ class ScanJob(OneDriveJob):
         self.engine = engine
         self._on_plan = on_plan
         self._on_progress = on_progress
-        super().__init__(description or _("Matching OneDrive books"), callback)
+        super().__init__(_title(description, _("Matching OneDrive books")), callback)
 
     def _run(self, notifications, abort, log):
         self.engine.on_progress = lambda fraction, message: self._progress(
@@ -139,7 +146,7 @@ class IndexJob(OneDriveJob):
 
     def __init__(self, engine: SyncEngine, callback, *, description: str | None = None) -> None:
         self.engine = engine
-        super().__init__(description or _("Checking the OneDrive folder"), callback)
+        super().__init__(_title(description, _("Checking the OneDrive folder")), callback)
 
     def _run(self, notifications, abort, log):
         self.engine.should_abort = abort.is_set
@@ -168,7 +175,7 @@ class TaskJob(OneDriveJob):
         self.operation = str(operation)
         self._on_plan = on_plan
         self._on_progress = on_progress
-        super().__init__(description or _("OneDrive Sync"), callback)
+        super().__init__(_title(description, _("OneDrive Sync")), callback)
 
     def _run(self, notifications, abort, log):
         self.engine.on_progress = lambda fraction, message: self._progress(
@@ -214,7 +221,7 @@ class UploadBooksJob(OneDriveJob):
     ) -> None:
         self.engine = engine
         self.book_ids = [int(book_id) for book_id in book_ids]
-        super().__init__(description or _("Uploading new books to OneDrive"), callback)
+        super().__init__(_title(description, _("Uploading new books to OneDrive")), callback)
 
     def _run(self, notifications, abort, log):
         self.engine.should_abort = abort.is_set
@@ -250,7 +257,7 @@ class ApplyJob(OneDriveJob):
         self._link_book = link_book
         self._on_plan = on_plan
         self._on_progress = on_progress
-        super().__init__(description or _("Applying OneDrive changes"), callback)
+        super().__init__(_title(description, _("Applying OneDrive changes")), callback)
 
     def _run(self, notifications, abort, log):
         self.engine.on_progress = lambda fraction, message: self._progress(
