@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0](https://github.com/JohannesHolzhaeuer/calibre-onedrive-sync/compare/v0.8.0...v0.9.0) (2026-12-12)
+
+
+### Features
+
+* add change-aware OneDrive synchronization ([6b18f2c](https://github.com/JohannesHolzhaeuer/calibre-onedrive-sync/commit/6b18f2cc413a968e48d517c82bd510b02ad0ead8))
+
+
+### Miscellaneous Chores
+
+* **deps-dev:** bump @commitlint/cli from 21.2.4 to 21.3.0 ([#46](https://github.com/JohannesHolzhaeuer/calibre-onedrive-sync/issues/46)) ([1c2115b](https://github.com/JohannesHolzhaeuer/calibre-onedrive-sync/commit/1c2115b78a2cc462f6e825a909ac24c141541cdf))
+* **deps-dev:** bump @commitlint/types from 21.2.3 to 21.3.0 ([#45](https://github.com/JohannesHolzhaeuer/calibre-onedrive-sync/issues/45)) ([bfbf313](https://github.com/JohannesHolzhaeuer/calibre-onedrive-sync/commit/bfbf3130a64ffe33598a76c17ffd974a83a0ad05))
+
+
+### Tests
+
+* enforce full statement coverage ([#43](https://github.com/JohannesHolzhaeuer/calibre-onedrive-sync/issues/43)) ([06aa217](https://github.com/JohannesHolzhaeuer/calibre-onedrive-sync/commit/06aa2173dd810ca6428c698fdd897ff1add7bfac))
+* reach 100% MC/DC with the mcdc-coverage plugin ([#47](https://github.com/JohannesHolzhaeuer/calibre-onedrive-sync/issues/47)) ([4de73e4](https://github.com/JohannesHolzhaeuer/calibre-onedrive-sync/commit/4de73e4d4cf0374ff543f2844c075a9aa02c1fa5))
+
 ## [0.8.0](https://github.com/JohannesHolzhaeuer/calibre-onedrive-sync/compare/v0.7.0...v0.8.0) (2026-11-22)
 
 
