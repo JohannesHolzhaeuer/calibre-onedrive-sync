@@ -1,8 +1,8 @@
 version: 2
 updates:
   # Python dev tooling (pyproject.toml optional-dependencies).
-  # The plugin runtime has ZERO pip dependencies, so only ruff + pytest
-  # are ever tracked here.
+  # The plugin runtime has ZERO pip dependencies, so only ruff, pytest,
+  # pytest-cov and the MC/DC measurement tool are ever tracked here.
   - package-ecosystem: "pip"
     directory: "/"
     schedule:

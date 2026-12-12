@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import types
+from pathlib import Path
 
 import pytest
 
@@ -223,3 +224,47 @@ def test_forget_drive_drops_every_record_and_delta_link(tmp_path):
         assert state.get_delta_link("drive", "folder") == ""
         # Records for another drive are untouched.
         assert state.is_imported("other", "keep")
+
+
+def test_a_partial_scope_keeps_the_legacy_state_filename(monkeypatch, tmp_path):
+    monkeypatch.setenv("CALIBRE_CONFIG_DIRECTORY", str(tmp_path))
+    assert Path(default_state_path("lib", "", "folder")).name == "state.sqlite"
+    assert Path(default_state_path("lib", "drive", "")).name == "state.sqlite"
+
+
+def test_a_state_file_without_a_parent_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with StateStore("plain.sqlite") as state:
+        state.set_meta("key", "value")
+        assert state.get_meta("key") == "value"
+    assert (tmp_path / "plain.sqlite").exists()
+
+
+def test_an_inner_failure_does_not_roll_back_the_outer_transaction(tmp_path):
+    with StateStore(str(tmp_path / "state.sqlite")) as state:
+        with pytest.raises(ValueError):
+            with state.transaction():
+                state.set_meta("outer", "1")
+                with state.transaction():
+                    state.set_meta("inner", "1")
+                    raise ValueError("inner boom")
+        # the outermost rollback still undid everything that was pending
+        assert state.get_meta("outer") == ""
+        assert state.get_meta("inner") == ""
+
+
+def test_a_nested_transaction_commits_only_with_its_outermost(tmp_path):
+    with StateStore(str(tmp_path / "state.sqlite")) as state:
+        with pytest.raises(ValueError):
+            with state.transaction():
+                with state.transaction():
+                    state.set_meta("nested", "1")
+                raise ValueError("outer boom")
+        # the inner exit did not commit: the outer rollback wiped it
+        assert state.get_meta("nested") == ""
+
+
+def test_remote_metadata_survives_an_untagged_file(tmp_path):
+    with StateStore(str(tmp_path / "state.sqlite")) as state:
+        state.set_remote_metadata("drive", "item", "Title", "Author")
+        assert state.get_remote_metadata("drive", "item", e_tag="new-tag") == ("Title", "Author")

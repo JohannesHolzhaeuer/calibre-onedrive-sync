@@ -53,6 +53,15 @@ def test_worker_without_profile_loader():
     assert successes[0]["profile"] == {}
 
 
+def test_worker_keeps_a_falsy_profile():
+    auth = FakeAuth()
+    worker = _AuthWorker(auth, lambda: None)
+    successes = []
+    worker.succeeded.connect(successes.append)
+    worker.run()
+    assert successes[0]["profile"] == {}
+
+
 def test_worker_ignores_profile_loader_failure():
     auth = FakeAuth()
 
@@ -85,6 +94,53 @@ def test_worker_cancel_sets_abort_flag():
     worker.cancel()
     worker.run()
     assert auth.abort() is True
+
+
+class RecordingLog:
+    """Stand-in for the module logger that records its warnings."""
+
+    def __init__(self) -> None:
+        self.warnings: list = []
+
+    def warning(self, *args) -> None:
+        self.warnings.append(args)
+
+
+def test_a_failure_after_cancellation_is_not_logged(monkeypatch):
+    """A cancelled sign-in is the user's choice, not an error to report."""
+    auth = FakeAuth()
+
+    def failing_complete(_code, *, should_abort=None):
+        raise RuntimeError("cannot finish")
+
+    monkeypatch.setattr(auth, "complete_device_code", failing_complete)
+    worker = _AuthWorker(auth)
+    worker.cancel()
+    log = RecordingLog()
+    monkeypatch.setattr(auth_dialog, "log", log)
+    failures = []
+    worker.failed.connect(failures.append)
+    worker.run()
+
+    assert failures == ["cannot finish"]
+    assert log.warnings == []
+
+
+def test_an_uncancelled_failure_is_logged(monkeypatch):
+    auth = FakeAuth()
+    auth.fail = True
+    worker = _AuthWorker(auth)
+    log = RecordingLog()
+    monkeypatch.setattr(auth_dialog, "log", log)
+    failures = []
+    worker.failed.connect(failures.append)
+    worker.run()
+
+    assert failures == ["cannot start"]
+    assert len(log.warnings) == 1
+    template, exc = log.warnings[0]
+    assert template == "OneDrive sign-in failed: %s"
+    assert str(exc) == "cannot start"
 
 
 class FakeWorker:
@@ -171,12 +227,37 @@ def test_dialog_show_code_ignores_browser_errors(dialog, monkeypatch):
     assert "USER" in widget.code.text()
 
 
+def test_the_status_falls_back_to_the_uri_then_to_empty(dialog):
+    widget, _opened = dialog
+
+    widget._show_code(DeviceCode("d", "USER", "https://microsoft.test/device"))
+    assert widget.status.text() == "https://microsoft.test/device"
+
+    widget._show_code(DeviceCode("d", "USER", ""))
+    assert widget.status.text() == ""
+
+
+def test_the_open_button_is_inert_before_the_code_arrives(dialog):
+    widget, opened = dialog
+    widget._open_browser()
+
+    assert opened == []
+
+
 def test_dialog_success(dialog):
     widget, _opened = dialog
     widget._on_success({"profile": {"displayName": "Alice"}})
     assert widget.signed_in
     assert widget.profile == {"displayName": "Alice"}
     assert widget._result == QDialog.DialogCode.Accepted
+
+
+def test_dialog_success_without_a_payload(dialog):
+    widget, _opened = dialog
+    widget._on_success(None)
+
+    assert widget.signed_in
+    assert widget.profile == {}
 
 
 def test_dialog_failure(dialog):
@@ -190,6 +271,14 @@ def test_dialog_reject_cancels_worker(dialog):
     widget, _opened = dialog
     widget.reject()
     assert widget._worker.cancelled
+    assert widget._result == QDialog.DialogCode.Rejected
+
+
+def test_dialog_reject_without_a_worker(dialog):
+    widget, _opened = dialog
+    widget._worker = None
+    widget.reject()
+
     assert widget._result == QDialog.DialogCode.Rejected
 
 

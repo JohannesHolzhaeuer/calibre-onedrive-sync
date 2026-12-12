@@ -140,6 +140,24 @@ def test_dialog_without_drive():
     assert "not available" in dialog.status.text()
 
 
+def test_a_missing_drives_payload_reports_the_error():
+    dialog = FolderPickerDialog(FakeGraph())
+
+    dialog._on_drives_loaded(None)
+
+    assert "not available" in dialog.status.text()
+
+
+def test_a_drive_without_a_name_or_owner_is_labelled_onedrive():
+    graph = FakeGraph()
+    graph.drives = [DriveInfo("", "")]
+    dialog = FolderPickerDialog(graph)
+    dialog.start()
+    dialog._thread.run()
+
+    assert dialog.tree.topLevelItem(0).text(0) == "OneDrive"
+
+
 def test_dialog_load_failure():
     graph = FakeGraph()
     graph.fail_folders = True
@@ -154,6 +172,43 @@ def test_dialog_reject():
     dialog = FolderPickerDialog(FakeGraph())
     dialog.reject()
     assert dialog._result == QDialog.DialogCode.Rejected
+
+
+def test_the_initial_entry_needs_an_item_id():
+    dialog = FolderPickerDialog(FakeGraph(), initial=FolderRef("drive", "", "Books", "/Books"))
+    dialog.start()
+    dialog._thread.run()
+
+    # Without an item id there is no one-click entry, only the drive root.
+    assert dialog.tree.topLevelItemCount() == 1
+    assert dialog.tree.topLevelItem(0).text(0) == "OneDrive - Alice"
+
+
+def test_the_initial_entry_needs_a_drive():
+    dialog = FolderPickerDialog(
+        FakeGraph(), initial=FolderRef("drive", "folder", "Books", "/Books")
+    )
+    dialog._drive = None
+
+    assert dialog._initial_node() is None
+
+
+def test_the_initial_entry_falls_back_to_the_selected_drive():
+    dialog = FolderPickerDialog(FakeGraph(), initial=FolderRef("", "folder", "Books", "/Books"))
+    dialog.start()
+    dialog._thread.run()
+    folder = dialog.tree.topLevelItem(0).data(0, Qt.ItemDataRole.UserRole)
+
+    assert folder.drive_id == "drive"
+
+
+def test_the_initial_entry_keeps_a_drive_that_has_no_id():
+    dialog = FolderPickerDialog(FakeGraph(), initial=FolderRef("", "folder", "Books", "/Books"))
+    dialog._drive = DriveInfo("", "")
+
+    folder = dialog._initial_node().data(0, Qt.ItemDataRole.UserRole)
+
+    assert folder.drive_id == ""
 
 
 def test_load_children_without_a_drive_does_nothing():
@@ -231,6 +286,128 @@ def test_children_from_another_drive_are_skipped():
     # Only the child that belongs to the selected drive is listed.
     assert root.childCount() == 1
     assert root.child(0).text(0) == "Mine"
+
+
+def test_children_without_a_drive_id_are_kept():
+    dialog = FolderPickerDialog(FakeGraph())
+    dialog.start()
+    dialog._thread.run()
+    root = dialog.tree.topLevelItem(0)
+
+    dialog._on_children_loaded(
+        root,
+        {
+            "root": RemoteItem("root", "OneDrive", "drive", is_folder=True),
+            "children": [RemoteItem("plain", "Plain", "", is_folder=True)],
+        },
+    )
+
+    assert root.childCount() == 1
+    assert root.child(0).text(0) == "Plain"
+
+
+def test_children_that_are_not_remote_items_are_skipped():
+    dialog = FolderPickerDialog(FakeGraph())
+    dialog.start()
+    dialog._thread.run()
+    root = dialog.tree.topLevelItem(0)
+
+    dialog._on_children_loaded(
+        root,
+        {
+            "root": RemoteItem("root", "OneDrive", "drive", is_folder=True),
+            "children": [{"id": "raw"}, RemoteItem("folder", "Books", "drive", is_folder=True)],
+        },
+    )
+
+    assert root.childCount() == 1
+    assert root.child(0).text(0) == "Books"
+
+
+def test_a_deleted_folder_child_is_skipped():
+    dialog = FolderPickerDialog(FakeGraph())
+    dialog.start()
+    dialog._thread.run()
+    root = dialog.tree.topLevelItem(0)
+
+    dialog._on_children_loaded(
+        root,
+        {
+            "root": RemoteItem("root", "OneDrive", "drive", is_folder=True),
+            "children": [
+                RemoteItem("gone", "Gone", "drive", is_folder=True, deleted=True),
+                RemoteItem("keep", "Keep", "drive", is_folder=True),
+            ],
+        },
+    )
+
+    assert root.childCount() == 1
+    assert root.child(0).text(0) == "Keep"
+
+
+def test_a_nameless_root_keeps_the_drive_summary_name():
+    dialog = FolderPickerDialog(FakeGraph())
+    dialog.start()
+    dialog._thread.run()
+    root = dialog.tree.topLevelItem(0)
+
+    dialog._on_children_loaded(
+        root,
+        {
+            "root": RemoteItem("root", "", "drive", is_folder=True),
+            "children": [],
+        },
+    )
+
+    assert root.text(0) == "OneDrive - Alice"
+
+
+def test_children_without_a_list_are_ignored():
+    dialog = FolderPickerDialog(FakeGraph())
+    dialog.start()
+    dialog._thread.run()
+    root = dialog.tree.topLevelItem(0)
+
+    dialog._on_children_loaded(root, {"children": None})
+
+    assert root.childCount() == 0
+
+
+def test_expanding_an_item_without_folder_data_does_nothing():
+    dialog = FolderPickerDialog(FakeGraph())
+    item = QTreeWidgetItem(["Raw"])
+
+    dialog._on_expanded(item)
+
+    assert dialog._loading == set()
+
+
+def test_the_select_button_needs_a_real_folder_id():
+    dialog = FolderPickerDialog(FakeGraph())
+    root_item = QTreeWidgetItem(["Root"])
+    root_item.setData(0, Qt.ItemDataRole.UserRole, FolderRef("drive", "", "OneDrive", "/"))
+    folder_item = QTreeWidgetItem(["Books"])
+    folder_item.setData(
+        0, Qt.ItemDataRole.UserRole, FolderRef("drive", "folder", "Books", "/Books")
+    )
+    dialog.tree.addTopLevelItem(root_item)
+    dialog.tree.addTopLevelItem(folder_item)
+    dialog.tree.setCurrentItem(root_item)
+
+    assert dialog.select_button.isEnabled() is False
+
+    dialog.tree.setCurrentItem(folder_item)
+    assert dialog.select_button.isEnabled() is True
+
+
+def test_a_current_item_without_payload_is_not_selectable():
+    dialog = FolderPickerDialog(FakeGraph())
+    item = QTreeWidgetItem(["Raw"])
+    dialog.tree.addTopLevelItem(item)
+    dialog.tree.setCurrentItem(item)
+
+    assert dialog._current_folder() is None
+    assert dialog.select_button.isEnabled() is False
 
 
 def test_current_folder_without_a_selection():

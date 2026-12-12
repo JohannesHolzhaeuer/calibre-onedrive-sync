@@ -12,6 +12,9 @@ __pycache__/
 .coverage
 coverage.xml
 htmlcov/
+# Local MC/DC artifacts (CI produces its own evidence artifacts)
+mcdc*.json
+mcdc*.html
 .venv/
 venv/
 

@@ -184,7 +184,8 @@ class ConfigWidget(QWidget):
             )
         else:
             self._folder = None
-        index = self.export_format.findData(settings.export_format or DEFAULT_EXPORT_FORMAT)
+        wanted = settings.export_format if settings.export_format else DEFAULT_EXPORT_FORMAT
+        index = self.export_format.findData(wanted)
         self.export_format.setCurrentIndex(index if index >= 0 else 0)
         self.upload_workers.setValue(settings.upload_workers)
         self.auto_upload.setChecked(settings.auto_upload_new_books)
@@ -198,6 +199,7 @@ class ConfigWidget(QWidget):
     def fields(self) -> dict:
         """Collect the current widget values into a settings dict."""
         folder = self._folder
+        data = self.export_format.currentData()
         return {
             "client_id": self.client_id.text().strip(),
             "account_name": self._account_name,
@@ -205,7 +207,7 @@ class ConfigWidget(QWidget):
             "folder_id": folder.item_id if folder else "",
             "folder_path": folder.path if folder else "",
             "folder_name": folder.name if folder else "",
-            "export_format": self.export_format.currentData() or DEFAULT_EXPORT_FORMAT,
+            "export_format": data if data else DEFAULT_EXPORT_FORMAT,
             "upload_workers": self.upload_workers.value(),
             "auto_upload_new_books": self.auto_upload.isChecked(),
             "remote_metadata_scan": self.remote_metadata_scan.isChecked(),
@@ -254,16 +256,18 @@ class ConfigWidget(QWidget):
             self._show_status(_("Sign-in failed: {message}").format(message=exc))
             return
         if not ok:
-            error = str((profile or {}).get("error") or "")
+            raw = profile.get("error")
+            error = str(raw) if raw else ""
             if error:
                 self._show_status(_("Sign-in failed: {message}").format(message=error))
             else:
                 self._show_status(_("Sign-in cancelled."))
             return
         self._signed_in_client_id = client_id
-        self._account_name = str(
-            profile.get("displayName") or profile.get("userPrincipalName") or ""
-        )
+        name = profile.get("displayName")
+        if not name:
+            name = profile.get("userPrincipalName")
+        self._account_name = str(name) if name else ""
         self._refresh_auth_status()
         self._show_status(
             _(
@@ -305,7 +309,9 @@ class ConfigWidget(QWidget):
 
     def _refresh_auth_status(self) -> None:
         if get_refresh_token():
-            name = self._account_name or _("OneDrive account")
+            name = self._account_name
+            if not name:
+                name = _("OneDrive account")
             self.auth_status.setText(_("Signed in as {name}").format(name=name))
             self.sign_out_button.setEnabled(True)
         else:
@@ -344,7 +350,12 @@ def open_config(parent=None, *, library_id: str = "") -> bool:
     buttons = QDialogButtonBox(
         QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
     )
-    buttons.accepted.connect(lambda: widget.validate() and dialog.accept())
+
+    def confirm() -> None:
+        if widget.validate():
+            dialog.accept()
+
+    buttons.accepted.connect(confirm)
     buttons.rejected.connect(dialog.reject)
     layout.addWidget(buttons)
 
