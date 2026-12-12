@@ -615,3 +615,54 @@ def test_start_upload_books_job_enqueues():
     assert manager.jobs == [job]
     assert job.engine is engine
     assert job.book_ids == [3]
+
+
+def test_jobs_name_themselves_when_no_description_is_given():
+    """Each job class has a translated default for calibre's job panel."""
+    engine = FakeReviewEngine()
+    apply_job = ApplyJob(
+        engine,
+        engine.plan,
+        [],
+        lambda _path: 1,
+        lambda _link: None,
+        lambda _job: None,
+    )
+
+    jobs = {
+        ScanJob(engine, lambda _job: None).description,
+        IndexJob(engine, lambda _job: None).description,
+        TaskJob(engine, "upload_all", lambda _job: None).description,
+        UploadBooksJob(engine, [1], lambda _job: None).description,
+        apply_job.description,
+    }
+
+    assert jobs == {
+        "Matching OneDrive books",
+        "Checking the OneDrive folder",
+        "OneDrive Sync",
+        "Uploading new books to OneDrive",
+        "Applying OneDrive changes",
+    }
+
+
+def test_an_explicit_description_wins_over_the_default():
+    engine = FakeReviewEngine()
+    job = ScanJob(engine, lambda _job: None, description="Scanning my books")
+
+    assert job.description == "Scanning my books"
+
+
+def test_the_job_location_prefers_the_folder_path():
+    """The log names a configured path; otherwise the folder id; else nothing."""
+    path_only = types.SimpleNamespace(
+        settings=types.SimpleNamespace(folder_path="C:/lib", folder_id="")
+    )
+    id_only = types.SimpleNamespace(
+        settings=types.SimpleNamespace(folder_path="", folder_id="folder")
+    )
+    neither = types.SimpleNamespace(settings=types.SimpleNamespace(folder_path="", folder_id=""))
+
+    assert sync_job._location(path_only) == "C:/lib"
+    assert sync_job._location(id_only) == "folder"
+    assert sync_job._location(neither) == ""

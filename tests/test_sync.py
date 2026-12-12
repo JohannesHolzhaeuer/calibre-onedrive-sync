@@ -1558,6 +1558,35 @@ def test_uploads_run_in_parallel_up_to_the_configured_workers(tmp_path):
     state.close()
 
 
+def test_a_pass_waits_for_uploads_that_are_still_in_flight(tmp_path):
+    """The queue can drain before every upload is done; the loop keeps waiting.
+
+    Four workers cover four books, so the first batch already empties the
+    queue: the ``while queue or pending`` loop must then keep waiting for the
+    files that are still on the wire instead of ending the pass early.
+    """
+    library = FakeLibrary()
+    for book_id in range(1, 5):
+        _local_book(library, book_id, f"Book {book_id}", "Jane Doe")
+    started = threading.Event()
+    release = threading.Event()
+    graph = GatingGraph(started, release)
+    settings = Settings(drive_id="drive", folder_id="folder", upload_workers=4)
+
+    def should_abort():
+        if started.is_set():
+            release.set()  # the files are on the wire; let them finish
+        return False
+
+    engine, state = make_engine(tmp_path, graph, library, settings, should_abort=should_abort)
+
+    result = engine.upload_all()
+
+    assert result.exported == 4
+    assert result.cancelled is False
+    state.close()
+
+
 def test_one_worker_uploads_exactly_one_file_at_a_time(tmp_path):
     graph = ConcurrencyGraph(party=1)
     library = FakeLibrary()
@@ -2858,6 +2887,33 @@ def test_rebuild_index_counts_rows_it_cannot_link(tmp_path):
     state.close()
 
 
+def test_rebuild_index_keeps_the_index_dirty_for_surviving_links(tmp_path):
+    """A pass that matches nothing must still refresh the folder index.
+
+    The link of a book calibre no longer has survives the rebuild; with no
+    match to dirty the index, the surviving link alone has to trigger the
+    rewrite so the folder does not lose the file's mapping.
+    """
+    graph = FakeGraph()
+    graph.recursive = [remote("r9", "Jane Doe - The Book.epub", size=4)]
+    library = FakeLibrary()
+    _local_book(library, 1, "Other Title", "Someone Else")
+    engine, state = make_engine(
+        tmp_path, graph, library, Settings(drive_id="drive", folder_id="folder")
+    )
+    state.link_book(
+        BookLink(book_id=9, drive_id="drive", item_id="r9", name="Jane Doe - The Book.epub")
+    )
+
+    result = engine.rebuild_index()
+
+    assert result.indexed == 0
+    # One unmatched remote file plus the unlinked local book.
+    assert result.skipped == 2
+    assert [name for name, _payload in graph.upload_history] == [INDEX_FILENAME]
+    state.close()
+
+
 def test_export_baselines_stay_empty_for_a_state_without_export_records(tmp_path):
     engine, state = make_engine(
         tmp_path,
@@ -2989,9 +3045,251 @@ def test_write_index_from_state_without_usable_links_writes_nothing(tmp_path):
     )
     # A link without item id and name cannot describe a file in the folder.
     state.link_book(BookLink(1, "drive", "", ""))
+    # A link with an item id but no file name is equally unusable for the index.
+    state.link_book(BookLink(2, "drive", "r2", ""))
 
     assert engine._write_index_from_state() is None
     assert graph.uploaded == []
+    state.close()
+
+
+def test_a_flush_without_any_usable_link_keeps_the_index_item(tmp_path):
+    graph = FakeGraph()
+    engine, state = make_engine(
+        tmp_path,
+        graph,
+        FakeLibrary(),
+        Settings(drive_id="drive", folder_id="folder"),
+    )
+    engine._index_dirty = True
+
+    engine._flush_index(force=True)
+
+    # Nothing was written, so there is no remote item to remember.
+    assert engine._index_item is None
+    assert graph.uploaded == []
+    state.close()
+
+
+def test_rebuild_index_without_matches_or_links_leaves_the_index_alone(tmp_path):
+    graph = FakeGraph()
+    graph.recursive = [remote("unrelated", "Zzz Unrelated File.epub", size=4)]
+    library = FakeLibrary()
+    _local_book(library, 1, "The Book", "Jane Doe")
+    engine, state = make_engine(
+        tmp_path, graph, library, Settings(drive_id="drive", folder_id="folder")
+    )
+
+    result = engine.rebuild_index()
+
+    assert result.indexed == 0
+    # Without links and without matches the folder index is not dirtied.
+    assert graph.uploaded == []
+    state.close()
+
+
+def test_a_local_book_without_identifiers_or_a_file_is_still_scanned(tmp_path):
+    class PlainLibrary(FakeLibrary):
+        # A protocol-compatible library that does not offer identifiers at all.
+        identifiers = None
+
+    library = PlainLibrary()
+    library.books.append(1)
+    library.titles_map[1] = "The Book"
+    library.authors_map[1] = "Jane Doe"
+    library.formats_map[1] = ["epub"]  # the format exists, but no file behind it
+    engine, state = make_engine(
+        tmp_path, FakeGraph(), library, Settings(drive_id="drive", folder_id="folder")
+    )
+
+    local = engine._local_book(1)
+
+    assert local.formats == ("epub",)
+    assert local.identifiers == {}
+    assert local.size == 0
+    assert local.mtime == 0.0
+    assert local.format == "epub"
+    state.close()
+
+
+def test_cached_metadata_with_only_authors_still_reaches_the_plan(tmp_path):
+    graph = FakeGraph()
+    graph.recursive = [remote("scan", "scan001.epub")]
+    library = FakeLibrary()
+    _local_book(library, 1, "The Book", "Jane Doe")
+    settings = Settings(drive_id="drive", folder_id="folder")
+    engine, state = make_engine(
+        tmp_path,
+        graph,
+        library,
+        settings,
+        metadata_reader=lambda _path, _fmt: ("", "Jane Doe"),
+    )
+
+    plan = engine.scan()
+    assert [entry.status for entry in plan.entries if entry.remote] == ["download"]
+    assert state.get_remote_metadata("drive", "scan", "") == ("", "Jane Doe")
+
+    # The second scan reads the cached authors-only result instead of probing.
+    plan = engine.scan()
+    assert [entry.status for entry in plan.entries if entry.remote] == ["download"]
+    state.close()
+
+
+def test_the_metadata_rebuild_uses_the_current_links(tmp_path):
+    graph = FakeGraph()
+    graph.recursive = [
+        remote("r1", "Jane Doe - The Book.epub"),
+        remote("r2", "Scan Other.epub"),
+    ]
+    library = FakeLibrary()
+    _local_book(library, 1, "The Book", "Jane Doe")
+    engine, state = make_engine(
+        tmp_path,
+        graph,
+        library,
+        Settings(drive_id="drive", folder_id="folder"),
+        metadata_reader=lambda _path, _fmt: ("A Different Title", "Somebody"),
+    )
+    state.link_book(BookLink(book_id=1, drive_id="drive", item_id="r1", name="r1.epub"))
+
+    plan = engine.scan()
+
+    statuses = {entry.remote.id: entry.status for entry in plan.entries if entry.remote}
+    assert statuses["r1"] == "matched"
+    # The probed metadata matches nothing; the saved links survive the rebuild.
+    assert statuses["r2"] == "download"
+    state.close()
+
+
+class _StreamingGraph(FakeGraph):
+    def iter_children(self, drive_id, folder_id, *, on_page=None):
+        if on_page is not None:
+            on_page(list(self.recursive))
+        yield from self.recursive
+
+
+def test_the_streaming_listing_also_serves_callers_without_a_page_hook(tmp_path):
+    graph = _StreamingGraph()
+    graph.recursive = [
+        remote("r", "Jane Doe - The Book.epub", size=4),
+        remote("gone", "Deleted Book.epub", deleted=True),
+    ]
+    library = FakeLibrary()
+    _local_book(library, 1, "The Book", "Jane Doe")
+    engine, state = make_engine(
+        tmp_path, graph, library, Settings(drive_id="drive", folder_id="folder")
+    )
+
+    # rebuild_index lists without an on_page hook; deleted files are dropped.
+    result = engine.rebuild_index()
+
+    assert result.indexed == 1
+    state.close()
+
+
+def test_a_link_with_a_different_format_is_not_reused_for_the_upload(tmp_path):
+    graph = FakeGraph()
+    graph.recursive = []
+    library = FakeLibrary()
+    _local_book(library, 1, "The Book", "Jane Doe", fmt="pdf")
+    settings = Settings(drive_id="drive", folder_id="folder")
+    engine, state = make_engine(tmp_path, graph, library, settings)
+    # The book is linked to an epub file, but this pass exports the pdf.
+    state.link_book(BookLink(book_id=1, drive_id="drive", item_id="old", name="Book.epub"))
+
+    plan = engine.upload_all()
+
+    assert plan.exported == 1
+    # The upload went out as a fresh file, not as a replacement of "old".
+    assert graph.uploaded[0][2] == "Jane Doe - The Book (1).pdf"
+    state.close()
+
+
+def test_a_remote_update_without_a_format_file_uses_the_remote_size(tmp_path):
+    graph = FakeGraph()
+    item = remote("r", "Jane Doe - The Book.epub", size=7, e_tag="remote-new")
+    graph.recursive = [item]
+    library = FakeLibrary()
+    _local_book(library, 1, "The Book", "Jane Doe")
+    settings = Settings(drive_id="drive", folder_id="folder")
+
+    def update_without_file(book_id, path, fmt):
+        library.files.pop((book_id, fmt), None)
+        return book_id
+
+    engine, state = make_engine(tmp_path, graph, library, settings, update_book=update_without_file)
+    state.mark_exported(ExportRecord(1, "epub", "drive", "r", item.name, "before", 4, 10.0))
+
+    plan = engine.scan()
+    row = next(entry for entry in plan.entries if entry.status == "remote_changed")
+    result = engine.apply_plan(plan, [row])
+
+    assert result.updated == 1
+    record = state.get_export(1, "epub")
+    # Without a local file the baseline falls back to the remote size and time.
+    assert record.size == 7
+    assert record.local_mtime == 0.0
+    state.close()
+
+
+def test_a_remote_update_of_a_sizeless_file_records_zero_bytes(tmp_path):
+    graph = FakeGraph()
+    item = remote("r", "Jane Doe - The Book.epub", size=0, e_tag="remote-new")
+    graph.recursive = [item]
+    library = FakeLibrary()
+    _local_book(library, 1, "The Book", "Jane Doe")
+    settings = Settings(drive_id="drive", folder_id="folder")
+
+    def update_without_file(book_id, path, fmt):
+        library.files.pop((book_id, fmt), None)
+        return book_id
+
+    engine, state = make_engine(tmp_path, graph, library, settings, update_book=update_without_file)
+    state.mark_exported(ExportRecord(1, "epub", "drive", "r", item.name, "before", 4, 10.0))
+
+    plan = engine.scan()
+    row = next(entry for entry in plan.entries if entry.status == "remote_changed")
+    result = engine.apply_plan(plan, [row])
+
+    assert result.updated == 1
+    record = state.get_export(1, "epub")
+    # A file without a reported size counts as zero bytes in the baseline.
+    assert record.size == 0
+    assert record.local_mtime == 0.0
+    state.close()
+
+
+def test_an_index_from_another_library_is_not_trusted_by_path(tmp_path):
+    graph = FakeGraph()
+    index = BookIndex(
+        library="another-library",
+        folder_id="folder",
+        books=[IndexEntry(1, "Jane Doe - The Book.epub", "r", "drive")],
+    )
+    graph.files["idx"] = index.to_json().encode()
+    graph.recursive = [remote("idx", INDEX_FILENAME)]
+    library = FakeLibrary()
+    settings = Settings(drive_id="drive", folder_id="folder")
+    engine, state = make_engine(tmp_path, graph, library, settings, library_id="this-library")
+
+    assert engine.index_available() is False
+    state.close()
+
+
+def test_an_index_without_books_is_not_usable(tmp_path):
+    graph = FakeGraph()
+    write_index(graph)
+    library = FakeLibrary()
+    engine, state = make_engine(
+        tmp_path, graph, library, Settings(drive_id="drive", folder_id="folder")
+    )
+
+    plan = engine.scan()
+
+    # An index without books is present on disk but carries no usable mapping.
+    assert plan.index is None
+    assert plan.index_present is False
     state.close()
 
 

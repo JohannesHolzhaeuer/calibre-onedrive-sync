@@ -41,7 +41,13 @@ class OneDriveSyncAction(InterfaceActionBase):
         from .gui.config_widget import open_config
         from .gui.library import library_identity
 
-        open_config(parent=gui, library_id=library_identity(gui) if gui is not None else "")
+        # ``library_identity`` already tolerates ``gui=None`` (every attribute
+        # lookup falls through to ``""``), so no ``is not None`` branch is
+        # needed here — and this module stays decision-free on purpose: the
+        # MC/DC measurement targets ``onedrive_sync.common`` and
+        # ``onedrive_sync.gui``, and a conditional here could never be
+        # instrumented (see CONTRIBUTING.md → "MC/DC").
+        open_config(parent=gui, library_id=library_identity(gui))
 
     def customization_help(self, gui=False):
         """Return help text so the plugin is reported as customizable.

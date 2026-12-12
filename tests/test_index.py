@@ -79,6 +79,23 @@ def test_from_json_rejects_a_non_object_document():
         BookIndex.from_json("not json")
 
 
+def test_from_json_prefers_format_and_falls_back_to_legacy_fmt():
+    """New indexes carry ``format``; older ones only know the ``fmt`` key."""
+    index = BookIndex.from_json(
+        json.dumps(
+            {
+                "books": [
+                    {"book_id": 1, "name": "a.epub", "format": "EPUB"},
+                    {"book_id": 2, "name": "b.epub", "fmt": "PDF"},
+                    {"book_id": 3, "name": "c.epub", "format": "", "fmt": None},
+                    {"book_id": 4, "name": "d.epub"},
+                ]
+            }
+        )
+    )
+    assert [entry.fmt for entry in index.books] == ["epub", "pdf", "", ""]
+
+
 def test_name_links_are_only_kept_for_unique_names():
     index = BookIndex(
         books=[

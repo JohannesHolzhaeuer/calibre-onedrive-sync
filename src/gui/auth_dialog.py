@@ -55,7 +55,8 @@ class _AuthWorker(QThread):
             profile = {}
             if self.profile_loader is not None:
                 try:
-                    profile = self.profile_loader() or {}
+                    loaded = self.profile_loader()
+                    profile = loaded if loaded else {}
                 except Exception:  # noqa: BLE001 - profile is cosmetic, the token is valid
                     profile = {}
             self.succeeded.emit({"token": token, "profile": profile})
@@ -142,7 +143,9 @@ class DeviceCodeDialog(QDialog):
 
     def _on_success(self, payload) -> None:
         self.signed_in = True
-        self.profile = dict((payload or {}).get("profile") or {})
+        data = payload if payload else {}
+        profile = data.get("profile")
+        self.profile = dict(profile) if profile else {}
         self.status.setText(_("Signed in."))
         self.accept()
 
