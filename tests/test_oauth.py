@@ -78,6 +78,28 @@ def test_start_device_code_rejects_incomplete_response():
         start_device_code("client", transport=transport)
 
 
+def test_start_device_code_accepts_the_legacy_verification_url():
+    transport = QueueTransport(
+        HttpResponse(200, b'{"device_code":"d","user_code":"U","verification_url":"https://x/url"}')
+    )
+    code = start_device_code("client", transport=transport)
+    assert code.verification_uri == "https://x/url"
+
+
+def test_start_device_code_rejects_a_missing_device_code():
+    transport = QueueTransport(
+        HttpResponse(200, b'{"user_code":"U","verification_uri":"https://x"}')
+    )
+    with pytest.raises(AuthError, match="incomplete"):
+        start_device_code("client", transport=transport)
+
+
+def test_start_device_code_rejects_a_missing_verification_uri():
+    transport = QueueTransport(HttpResponse(200, b'{"device_code":"d","user_code":"U"}'))
+    with pytest.raises(AuthError, match="incomplete"):
+        start_device_code("client", transport=transport)
+
+
 def test_start_device_code_maps_http_error():
     transport = QueueTransport(
         HttpError(400, '{"error":"invalid_client","error_description":"bad app"}')
@@ -306,3 +328,25 @@ def test_default_app_uses_consumers_tenant():
 def test_constants():
     assert "Files.ReadWrite.All" in oauth.SCOPES
     assert oauth.TENANT == "common"
+
+
+def test_poll_device_code_keeps_polling_when_not_aborted():
+    transport = QueueTransport(
+        HttpError(400, '{"error":"authorization_pending"}'),
+        token_response(),
+    )
+    token = poll_device_code(
+        "client",
+        device_code(),
+        transport=transport,
+        sleep=lambda _seconds: None,
+        clock=lambda: 0,
+        should_abort=lambda: False,
+    )
+    assert token.access_token == "access"
+
+
+def test_poll_device_code_declined_without_description():
+    transport = QueueTransport(HttpError(400, '{"error":"authorization_declined"}'))
+    with pytest.raises(AuthError, match="Sign-in was declined."):
+        poll_device_code("client", device_code(), transport=transport, clock=lambda: 0)

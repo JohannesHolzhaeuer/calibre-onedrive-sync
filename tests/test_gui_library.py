@@ -225,6 +225,33 @@ def test_library_metadata():
     assert library.formats(2) == ["mobi"]
 
 
+def test_library_title_and_authors_fall_back_to_empty_strings():
+    gui = FakeGui()
+    gui.current_db.new_api.fields = {}
+    library = CalibreLibrary(gui)
+
+    assert library.title(3) == ""
+    assert library.authors(3) == ""
+
+
+def test_library_formats_accepts_a_list():
+    gui = FakeGui()
+    gui.current_db.new_api.fields = {("formats", 1): ["EPUB", "PDF"]}
+    library = CalibreLibrary(gui)
+
+    assert library.formats(1) == ["epub", "pdf"]
+
+
+def test_update_format_takes_the_format_from_the_file(tmp_path):
+    path = tmp_path / "book.epub"
+    path.write_bytes(b"data")
+    gui = FakeGui()
+    library = CalibreLibrary(gui)
+
+    assert library.update_format(1, str(path), "") == 1
+    assert gui.current_db.new_api.format_writes[-1][:2] == (1, "EPUB")
+
+
 def test_library_formats_handles_fallback():
     gui = FakeGui()
     gui.current_db.new_api.fields = {("formats", 1): None}
@@ -317,6 +344,45 @@ def test_library_format_file_ignores_legacy_db_errors():
     assert library.format_file(1, "epub") is None
 
 
+def test_library_format_file_without_any_calibre_path():
+    gui = FakeGui()
+    gui.current_db.new_api.format_abspath = None
+    gui.current_db.format = None
+    library = CalibreLibrary(gui)
+
+    assert library.format_file(1, "epub") is None
+
+
+def test_library_identity_accepts_callable_uuid_accessors():
+    class CallableApi:
+        def library_id(self):
+            return "callable-uuid"
+
+    gui = types.SimpleNamespace(current_db=types.SimpleNamespace(new_api=CallableApi()))
+
+    assert library_identity(gui) == "uuid:callable-uuid"
+
+
+def test_library_identity_accepts_a_callable_path_accessor():
+    class CallableDb:
+        def library_path(self):
+            return "C:/Books"
+
+    gui = types.SimpleNamespace(current_db=CallableDb())
+    expected = f"path:{os.path.normcase(os.path.realpath('C:/Books'))}"
+
+    assert library_identity(gui) == expected
+
+
+def test_the_display_name_falls_back_to_the_db_path_attribute():
+    gui = FakeGui()
+    gui.current_db.new_api.library_path = ""
+    gui.current_db.library_path = ""
+    gui.current_db.path = "X:/Elsewhere"
+
+    assert library_display_name(gui) == "X:/Elsewhere"
+
+
 def install_metadata_shim(monkeypatch):
     module = types.ModuleType("calibre.ebooks.metadata.meta")
     module.get_metadata = lambda stream, fmt: {
@@ -368,6 +434,18 @@ def test_library_identifiers_accepts_pair_list():
     assert library.identifiers(1) == {"isbn": "1"}
 
 
+def test_library_identifiers_ignores_unusable_pairs():
+    gui = FakeGui()
+    gui.current_db.new_api.fields[("identifiers", 1)] = [
+        ("isbn", "1"),
+        "broken",
+        ("x", ""),
+    ]
+    library = CalibreLibrary(gui)
+
+    assert library.identifiers(1) == {"isbn": "1"}
+
+
 def test_read_metadata(monkeypatch, tmp_path):
     install_metadata_shim(monkeypatch)
     path = tmp_path / "book.epub"
@@ -405,6 +483,8 @@ def test_metadata_title_authors_handles_objects():
     assert _metadata_title_authors(Meta()) == ("T", "A")
     assert _metadata_title_authors(None) == ("", "")
     assert _metadata_title_authors({"title": "T", "authors": "A"}) == ("T", "A")
+    assert _metadata_title_authors({}) == ("", "")
+    assert _metadata_title_authors({"authors": "A"}) == ("", "A")
 
 
 def test_add_book_to_library(monkeypatch, tmp_path):

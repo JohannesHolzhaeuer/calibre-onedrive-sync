@@ -141,11 +141,26 @@ ruff check src tests build build.py
 ruff format --check src tests build build.py
 pytest
 pytest --cov --cov-report=term-missing   # required: 100 % statement coverage
+pytest --mcdc onedrive_sync.common --mcdc onedrive_sync.gui \
+    --mcdc-fail-under 100               # required: 100 % MC/DC (DO-178C)
 ```
 
 `tests/conftest.py` registers `src/` as the `onedrive_sync` package and injects
 headless calibre/Qt stand-ins so the GUI modules can be imported and tested
-without calibre installed. CI additionally uploads `coverage.xml` to Codecov.
+without calibre installed. CI additionally uploads `coverage.xml` to Codecov
+and `mcdc.json`/`mcdc.html` as the `mcdc-evidence` artifact.
+
+MC/DC is a second merge gate, measured by the `mcdc-coverage` pytest plugin
+(dev/CI only, pinned to a commit — never a plugin runtime import) over
+`onedrive_sync.common` + `onedrive_sync.gui`. A condition counts only when a
+test pair shows it independently affecting its decision (masking MC/DC). When a
+condition genuinely cannot be covered, exclude it with a trailing pragma on the
+decision node's first line — `# pragma: no mcdc: constant|degenerate|unreachable`
+— and document which of the three reasons applies (see CONTRIBUTING.md →
+"MC/DC"). Prefer a behaviour-identical restructure over a pragma whenever the
+real condition is coverable: turn `X or CONST` fallbacks into `if not X:`
+statements and add a test for each side. The zip-root `src/__init__.py` is
+outside the scope: it is decision-free wiring by design.
 
 Coverage is a merge gate: `[tool.coverage.report].fail_under = 100` makes
 `pytest --cov` fail below 100 %, `codecov.yml` requires no decrease vs. the

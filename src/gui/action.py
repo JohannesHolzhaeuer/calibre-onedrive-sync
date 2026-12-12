@@ -63,6 +63,14 @@ from .sync_job import (
 log = get_logger("onedrive_sync.action")
 
 
+def _folder_label(*parts: str) -> str:
+    """The first folder attribute the user can recognise; any part beats none."""
+    for value in parts:
+        if value:
+            return value
+    return ""
+
+
 class OneDriveSyncInterfaceAction(InterfaceAction):
     """Toolbar action that opens the review window or starts a sync."""
 
@@ -256,10 +264,10 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
         dialog.set_context(
             library=library_display_name(self.gui),
             account=getattr(settings, "account_name", ""),
-            folder=(
-                getattr(settings, "folder_path", "")
-                or getattr(settings, "folder_name", "")
-                or getattr(settings, "folder_id", "")
+            folder=_folder_label(
+                getattr(settings, "folder_path", ""),
+                getattr(settings, "folder_name", ""),
+                getattr(settings, "folder_id", ""),
             ),
         )
         dialog.start_scanning(_("Checking the OneDrive folder for a calibre index…"))
@@ -342,7 +350,9 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
             return
         if getattr(job, "failed", False):
             exception = getattr(job, "exception", None)
-            message = str(exception or _("Unknown error"))
+            if not exception:
+                exception = _("Unknown error")
+            message = str(exception)
             log.warning("Could not check the OneDrive folder: %s", message)
             missing = isinstance(exception, GraphError) and exception.status == 404
             if missing:
@@ -462,11 +472,16 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
         except Exception:  # noqa: BLE001 - the session still works
             log.warning("Could not save the selected OneDrive folder", exc_info=True)
 
+    def _question_parent(self):
+        """Modal questions belong on the review window while it is open."""
+        if self._review_dialog is not None:
+            return self._review_dialog
+        return self.gui
+
     def _offer_folder_adoption(self) -> bool:
         """Offer the safe default before mentioning destructive recovery."""
-        parent = self._review_dialog if self._review_dialog is not None else self.gui
         answer = QMessageBox.question(
-            parent,
+            self._question_parent(),
             _("OneDrive Sync"),
             _(
                 "No usable calibre index was found. Review the existing files without "
@@ -480,10 +495,9 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
 
     def _offer_fresh_upload(self, settings) -> bool:
         """Ask whether to empty the folder and upload the whole library."""
-        folder = settings.folder_path or settings.folder_name or settings.folder_id
-        parent = self._review_dialog if self._review_dialog is not None else self.gui
+        folder = _folder_label(settings.folder_path, settings.folder_name, settings.folder_id)
         answer = QMessageBox.question(
-            parent,
+            self._question_parent(),
             _("OneDrive Sync"),
             _(
                 "No calibre index was found in {folder}. Clear that folder and "
@@ -739,7 +753,10 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
                 self._show_status(_("Automatic OneDrive upload cancelled."))
                 return
             if getattr(job, "failed", False):
-                message = str(getattr(job, "exception", "") or _("Unknown error"))
+                exception = getattr(job, "exception", "")
+                if not exception:
+                    exception = _("Unknown error")
+                message = str(exception)
                 log.warning("Automatic OneDrive upload failed: %s", message)
                 self._show_status(
                     _("Automatic OneDrive upload failed: {message}").format(message=message)
@@ -825,10 +842,12 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
         if getattr(job, "failed", False):
             exception = getattr(job, "exception", None)
             log.warning("OneDrive matching failed: %s", exception, exc_info=exception is not None)
+            if not exception:
+                exception = _("Unknown error")
             self._scan_failed(
                 dialog,
                 _("Could not compare the library with OneDrive: {message}").format(
-                    message=str(exception or _("Unknown error"))
+                    message=str(exception)
                 ),
             )
             return
@@ -964,7 +983,9 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
         dialog = self._review_dialog
         if dialog is not None:
             dialog.start_task(task)
-        self._show_status(status or self._task_status(task))
+        if not status:
+            status = self._task_status(task)
+        self._show_status(status)
 
     def _task_status(self, task: str) -> str:
         if task == "upload_all":
@@ -998,7 +1019,10 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
             return
         if getattr(job, "failed", False):
             self._next_task = ""
-            message = str(getattr(job, "exception", "") or _("Unknown error"))
+            exception = getattr(job, "exception", "")
+            if not exception:
+                exception = _("Unknown error")
+            message = str(exception)
             log.warning("OneDrive action %s failed: %s", task, message)
             self._end_task(
                 dialog,
@@ -1148,7 +1172,10 @@ class OneDriveSyncInterfaceAction(InterfaceAction):
             return
 
         if getattr(job, "failed", False):
-            message = str(getattr(job, "exception", "") or _("Unknown error"))
+            exception = getattr(job, "exception", "")
+            if not exception:
+                exception = _("Unknown error")
+            message = str(exception)
             log.warning("OneDrive sync failed: %s", message)
             self._end_task(
                 self._review_dialog,

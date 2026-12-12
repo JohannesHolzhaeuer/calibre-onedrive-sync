@@ -7,6 +7,7 @@ from onedrive_sync.common.models import BookLink, ExportRecord, RemoteItem
 from onedrive_sync.common.reconcile import (
     MATCH_THRESHOLD,
     LocalBook,
+    _best_book_for_remote,
     build_pending_plan,
     build_reconcile_plan,
     match_score,
@@ -152,6 +153,8 @@ def test_additional_single_export_formats_are_supported():
     for fmt in ("azw3", "mobi", "fb2", "cbz", "txt"):
         assert pick_format((fmt.upper(),), fmt) == fmt
         assert pick_format(("epub", fmt), fmt) == fmt
+    # A configured single format the book does not have selects nothing.
+    assert pick_format(("epub",), "mobi") is None
 
 
 def test_plan_assigns_upload_download_and_local_only():
@@ -503,6 +506,51 @@ def test_change_detection_distinguishes_local_remote_and_conflicting_edits():
         ).summary()
     )
 
+    # A baseline recorded for the file's format still compares it even when
+    # the book's current calibre format differs: without a note, no transfer.
+    pdf_record = ExportRecord(
+        book_id=1,
+        fmt="pdf",
+        drive_id="drive",
+        item_id="rp",
+        name="Author - The Book.pdf",
+        e_tag="before",
+        size=4,
+        local_mtime=10.0,
+    )
+    assert (
+        build_reconcile_plan(
+            [book(1, "The Book", "Author")],
+            [remote("rp", "Author - The Book.pdf")],
+            exports={(1, "pdf"): pdf_record},
+        )
+        .entries[0]
+        .note
+        == "Matched automatically"
+    )
+
+    # A baseline without an ETag never reports a remote change.
+    untagged = ExportRecord(
+        book_id=1,
+        fmt="epub",
+        drive_id="drive",
+        item_id="r",
+        name="Author - The Book.epub",
+        e_tag="",
+        size=4,
+        local_mtime=10.0,
+    )
+    assert (
+        build_reconcile_plan(
+            [book(1, "The Book", "Author", size=4, mtime=10.0)],
+            [remote("r", "Author - The Book.epub", e_tag="changed")],
+            exports={(1, "epub"): untagged},
+        )
+        .entries[0]
+        .status
+        == "matched"
+    )
+
 
 def test_assignment_rounds_reuse_cached_scores(monkeypatch):
     import onedrive_sync.common.reconcile as reconcile
@@ -554,3 +602,97 @@ def test_with_link_keeps_the_index():
     assert rebuilt.index_present is True
     matched = [entry for entry in rebuilt.entries if entry.status == "matched"]
     assert matched[0].remote.id == "r2"
+
+
+def test_match_score_tolerates_a_partial_author_name():
+    # The file's author contains the book's author ("Jane" ⊂ "Jane Doe")…
+    local = book(1, "The Book", "Jane")
+    assert match_score(remote("a", "Jane Doe - The Book.epub"), local) == 98
+    # …and the book's author contains the file's author ("Sue Jane" ⊃ "Jane").
+    compound = book(2, "The Book", "Sue Jane")
+    assert match_score(remote("b", "Jane - The Book.epub"), compound) == 98
+
+
+def test_match_score_tolerates_a_title_contained_in_the_book_title():
+    local = book(1, "Die Lama Gang", "Drei gegen Spukerei")
+    meta = {"m": ("Lama", "Drei gegen Spukerei")}
+    assert match_score(remote("m", "Die Lama Gang.epub"), local, meta) == 92
+
+
+def test_match_score_caps_equal_titles_with_a_conflicting_file_author():
+    local = book(1, "Die Lama Gang", "Drei gegen Spukerei")
+    meta = {"m": ("Die Lama Gang", "Auf Wolke 7")}
+    # The file names the same title but a different author: another episode.
+    assert match_score(remote("m", "Die Lama Gang.epub"), local, meta) == 60
+
+
+def test_near_identical_titles_score_only_with_author_evidence():
+    local = book(1, "Die Lama Gang", "Drei gegen Spukerei")
+    meta = {"m": ("Die Lama Gong", "Drei gegen Spukerei")}
+    assert match_score(remote("m", "Die Lama Gong.epub"), local, meta) == 84
+    # Without author evidence the same similarity stays below the threshold.
+    stranger = book(2, "Die Lama Gang", "Bob")
+    other = {"m": ("Die Lama Gong", "Auf Wolke 7")}
+    assert match_score(remote("m", "Die Lama Gong.epub"), stranger, other) == 0
+
+
+def test_metadata_with_an_empty_title_is_ignored():
+    local = book(1, "Die Lama Gang", "Drei gegen Spukerei")
+    meta = {"m": ("   ", "Drei gegen Spukerei")}
+    # The blank metadata title never becomes a candidate; the file name decides.
+    assert match_score(remote("m", "Die Lama Gang.epub"), local, meta) == 90
+
+
+def test_with_link_replaces_a_books_previous_link_and_keeps_others():
+    locals_ = [book(1, "Book", "Author"), book(2, "Other", "Author")]
+    remotes = [remote("r0", "Old.epub"), remote("r2", "Book.epub"), remote("r9", "Other.epub")]
+    plan = build_reconcile_plan(
+        locals_, remotes, links={("drive", "r0"): 1, ("drive", "r2"): 3, ("drive", "r9"): 2}
+    )
+
+    linked = plan.with_link(1, remotes[1])
+
+    matched = {entry.local.book_id: entry for entry in linked.entries if entry.status == "matched"}
+    assert matched[1].remote.id == "r2"
+    assert matched[1].note == "Linked"
+    assert matched[2].remote.id == "r9"
+    downloads = [entry for entry in linked.entries if entry.status == "download"]
+    assert [entry.remote.id for entry in downloads] == ["r0"]
+    assert linked.links == {("drive", "r2"): 1, ("drive", "r9"): 2}
+
+
+def test_with_link_normalizes_a_missing_drive_id():
+    plan = build_reconcile_plan([book(1, "Book", "Author")], [])
+    linked = plan.with_link(1, remote("r2", "Book.epub", drive=""))
+    assert linked.links == {("", "r2"): 1}
+
+
+def test_two_saved_links_to_one_book_keep_one_file():
+    locals_ = [book(1, "Book", "Author")]
+    remotes = [remote("r1", "A - Book.epub"), remote("r2", "B - Book.epub")]
+    plan = build_reconcile_plan(locals_, remotes, links={("drive", "r1"): 1, ("drive", "r2"): 1})
+    matched = [entry for entry in plan.entries if entry.status == "matched"]
+    assert len(matched) == 1
+    assert matched[0].remote.id == "r1"
+    duplicates = [entry for entry in plan.entries if entry.status == "duplicate"]
+    assert [entry.remote.id for entry in duplicates] == ["r2"]
+    assert duplicates[0].note == "Duplicate of A - Book.epub (kept)"
+
+
+def test_a_direct_id_copy_yields_to_an_existing_link():
+    locals_ = [book(1, "Book", "Author")]
+    remotes = [remote("r1", "Book (1).epub"), remote("r2", "Book (1).epub")]
+    plan = build_reconcile_plan(locals_, remotes, links={("drive", "r1"): 1})
+    matched = [entry for entry in plan.entries if entry.status == "matched"]
+    assert len(matched) == 1
+    assert matched[0].remote.id == "r1"
+    duplicates = [entry for entry in plan.entries if entry.status == "duplicate"]
+    assert [entry.remote.id for entry in duplicates] == ["r2"]
+
+
+def test_best_book_for_remote_scores_without_an_injected_scorer():
+    candidate = remote("r1", "Author - The Book.epub")
+    local = book(1, "The Book", "Author")
+    assert _best_book_for_remote(candidate, [local], {}, "epub_or_pdf") == (1, 98, [1])
+    unrelated = remote("r2", "Unrelated File.epub")
+    assert _best_book_for_remote(unrelated, [local], {}, "epub_or_pdf") == (None, 0, [])

@@ -11,6 +11,9 @@ dev = [
     "pytest>=8.0",
     "pytest-cov>=5.0",
     "ruff>=0.6",
+    # MC/DC measurement (DO-178C Level A structural coverage). Dev/CI only,
+    # never imported by plugin runtime code. Not on PyPI — pinned to a commit.
+    "mcdc-coverage @ git+https://github.com/Wayfinder-Systems-Group/mcdc-coverage@e8bab253dc9cd1920d7f822828934374b2b363d9",
 ]
 
 # ---------------------------------------------------------------------------

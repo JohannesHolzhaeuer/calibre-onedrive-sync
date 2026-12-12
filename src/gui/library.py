@@ -70,10 +70,12 @@ class CalibreLibrary:
         return [int(book_id) for book_id in self.api.all_book_ids()]
 
     def title(self, book_id: int) -> str:
-        return str(self.api.field_for("title", int(book_id), default_value="") or "")
+        title = self.api.field_for("title", int(book_id), default_value="")
+        return str(title) if title else ""
 
     def authors(self, book_id: int) -> str:
-        value = self.api.field_for("authors", int(book_id), default_value=[]) or []
+        raw = self.api.field_for("authors", int(book_id), default_value=[])
+        value = raw if raw else []
         if isinstance(value, str):
             return value
         return " & ".join(str(author) for author in value)
@@ -100,7 +102,8 @@ class CalibreLibrary:
             return [value.lower()]
         if isinstance(value, dict):
             return [str(fmt).lower() for fmt in value]
-        return [str(fmt).lower() for fmt in value or []]
+        items = value if value else []
+        return [str(fmt).lower() for fmt in items]
 
     def format_file(self, book_id: int, fmt: str) -> tuple[str, float, int] | None:
         path = self._format_path(book_id, fmt)
@@ -198,7 +201,8 @@ def add_book_to_library(gui, path: str) -> int | None:
     with open(path, "rb") as stream:
         metadata = get_metadata(stream, fmt.lower())
     ids, _duplicates = api.add_books([(metadata, {fmt: path})], add_duplicates=True)
-    ids = [int(book_id) for book_id in ids or []]
+    added = ids if ids else []
+    ids = [int(book_id) for book_id in added]
     _refresh_library_view(gui, ids)
     return ids[0] if ids else None
 
@@ -242,7 +246,9 @@ def _metadata_title_authors(metadata) -> tuple[str, str]:
         authors = getattr(metadata, "authors", "")
     if isinstance(authors, (list, tuple)):
         authors = " & ".join(str(author) for author in authors if author)
-    return str(title or ""), str(authors or "")
+    title_text = str(title) if title else ""
+    authors_text = str(authors) if authors else ""
+    return title_text, authors_text
 
 
 def _refresh_library_view(gui, ids: list[int]) -> None:

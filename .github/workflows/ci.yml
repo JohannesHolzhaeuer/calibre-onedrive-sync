@@ -31,11 +31,13 @@ jobs:
           python-version: "3.11"
 
       # Only dev-only tooling. The plugin runtime has ZERO pip dependencies:
-      # ruff, pytest and pytest-cov must never become plugin import dependencies.
+      # ruff, pytest, pytest-cov and mcdc-coverage must never become plugin
+      # import dependencies. mcdc-coverage is pinned to a commit (not on PyPI).
       - name: Install dev tooling
         run: |
           pip install --upgrade pip
           pip install ruff pytest pytest-cov
+          pip install "mcdc-coverage @ git+https://github.com/Wayfinder-Systems-Group/mcdc-coverage@e8bab253dc9cd1920d7f822828934374b2b363d9"
 
       - name: Lint (ruff check)
         run: ruff check src tests build build.py
@@ -52,6 +54,28 @@ jobs:
 
       - name: Test (pytest + coverage)
         run: pytest --cov --cov-report=term-missing --cov-report=xml
+
+      # DO-178C Level A structural coverage: every atomic condition of every
+      # decision in the shipped logic must be shown to independently affect
+      # its decision (masking MC/DC). The 100% floor is the merge gate; the
+      # JSON/HTML artifacts are the evidence package (condition -> proving
+      # tests, recorded exclusions with reasons, tool version stamp).
+      # Scope: onedrive_sync.common + onedrive_sync.gui. The zip-root entry
+      # module (src/__init__.py) is decision-free wiring by design, so there
+      # is nothing there to measure (see CONTRIBUTING.md → MC/DC).
+      - name: MC/DC (DO-178C structural coverage)
+        run: >
+          pytest --mcdc onedrive_sync.common --mcdc onedrive_sync.gui
+          --mcdc-fail-under 100 --mcdc-json mcdc.json --mcdc-html mcdc.html
+
+      - name: Upload MC/DC evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: mcdc-evidence
+          path: |
+            mcdc.json
+            mcdc.html
+          if-no-files-found: error
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7

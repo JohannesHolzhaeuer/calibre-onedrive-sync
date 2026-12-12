@@ -41,6 +41,7 @@ Thanks for your interest in `calibre-onedrive-sync`!
    ruff check src tests build build.py
    ruff format --check src tests build build.py
    pytest --cov --cov-report=term-missing
+   pytest --mcdc onedrive_sync.common --mcdc onedrive_sync.gui --mcdc-fail-under 100
    python build/sync_version.py --check
    python build.py
    ```
@@ -114,6 +115,72 @@ It runs only when all of the following are true:
   folder).
 - Live tests are **not** part of CI and must not be added to it.
 
+## MC/DC (DO-178C structural coverage)
+
+On top of the 100 % statement-coverage gate, the shipped decision logic is
+measured against **modified condition/decision coverage (MC/DC)** — the Level A
+structural-coverage criterion from DO-178C. A condition is only counted when a
+pair of tests shows it *independently* affecting its decision (masking MC/DC:
+the two observations differ in that one condition, have opposite decision
+outcomes and agree on every other condition evaluated in both).
+
+- **Tool:** the `mcdc-coverage` pytest plugin, installed pinned to a commit
+  (`pyproject.toml` → `[project.optional-dependencies].dev`) because it is not
+  published on PyPI. It is dev/CI tooling only and must never be imported by
+  plugin runtime code.
+- **Scope:** `onedrive_sync.common` + `onedrive_sync.gui` — every decision of
+  the shipped logic. The zip-root `src/__init__.py` is deliberately outside the
+  scope: it is decision-free wiring (calibre registers exactly one `Plugin`
+  subclass there), so there is nothing to measure.
+- **Gate:** `--mcdc-fail-under 100`. CI runs the suite with it and uploads the
+  `mcdc.json`/`mcdc.html` evidence artifacts (`mcdc-evidence`); the same run
+  must pass locally before pushing:
+
+  ```bash
+  pytest --mcdc onedrive_sync.common --mcdc onedrive_sync.gui \
+      --mcdc-fail-under 100 --mcdc-json mcdc.json --mcdc-html mcdc.html
+  ```
+
+### When a condition genuinely cannot be covered
+
+Three documented reason categories exist, spelled out in the pragma itself:
+
+| Reason | Meaning | Example |
+| --- | --- | --- |
+| `constant` | The leaf is a constant expression whose truth never varies (`X or CONST` fallbacks, `row["x"] or ""`), so no test pair can ever flip it. | `name=str(raw.get("name") or "")` |
+| `degenerate` | The outcome is provably constant in every reachable state (`while True:` retry loops, an injected seam that is always callable). | `while True:` in `http.py`/`graph.py` |
+| `unreachable` | The condition can never take one of its outcomes given the invariants of the caller. | `entry.remote` already guaranteed by the plan builder |
+
+The pragma is a **trailing comment on the decision node's first line**:
+
+```python
+while True:  # pragma: no mcdc: degenerate
+    ...
+```
+
+Because `ruff format` may wrap a long line and move a trailing comment onto a
+later line (where the tool can no longer bind it to the decision), write the
+code already pre-wrapped so the pragma stays on the line of the first operand.
+
+### Restructure first, pragma second
+
+A `X or CONST` fallback whose real condition *is* coverable must not be
+pragmatised — restructure it behaviour-identically so both outcomes become
+coverable, and let a test exercise each side:
+
+```python
+# before: `str(exception or _("Unknown error"))` — the fallback call is
+#         always truthy, so no pair can ever flip the fallback leaf
+if not exception:
+    exception = _("Unknown error")
+message = str(exception)
+```
+
+Prefer removing a dead defensive guard outright when the surrounding design
+already guarantees the condition (that is what happened in `common.reconcile`
+and `common.sync` during the initial MC/DC pass). A pragma is only the right
+answer when the condition is genuinely unobservable.
+
 ## Hard product constraints
 
 - **No password handling and no cloud SDK.** Authentication uses the OAuth 2.0
@@ -155,8 +222,10 @@ Every change to this repo goes through the automated gates; `dist/` is
 **CI-produced and gitignored** — artifacts are never committed.
 
 - **Required checks** on every PR (branch protection):
-  1. `lint, test, build` — ruff lint/format, pytest + coverage, version-sync
-     check, plugin build with ROOT-level artifact validation.
+  1. `lint, test, build` — ruff lint/format, pytest + coverage, **MC/DC
+     (`--mcdc-fail-under 100`, evidence uploaded as the `mcdc-evidence`
+     artifact)**, version-sync check, plugin build with ROOT-level artifact
+     validation.
   2. `Conventional Commits` — the PR title and every commit.
 - **Releases**: merging the release-please PR into `main` tags a **draft**
   release (version bump + CHANGELOG). `release-artifact.yml` then builds

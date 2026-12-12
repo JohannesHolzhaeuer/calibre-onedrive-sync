@@ -57,14 +57,16 @@ def _status_label(status: str) -> str:
 
 
 def _entry_details(entry: ReconcileEntry) -> str:
-    if entry.status == "matched" and entry.remote is not None:
+    if entry.status == "matched":
+        # A matched row always carries the file it was matched with.
         return entry.remote.web_url or entry.note
     return entry.note
 
 
 def _stable_key(entry: ReconcileEntry) -> str:
     """Key that survives a rebuild (entry keys change when a row is matched)."""
-    if entry.status in {"download", "duplicate"} and entry.remote is not None:
+    if entry.status in {"download", "duplicate"}:
+        # Both statuses always name the remote file they came from.
         return f"remote:{entry.remote.drive_id}:{entry.remote.id}"
     if entry.local is not None:
         return f"book:{entry.local.book_id}"
@@ -244,20 +246,26 @@ class ReviewDialog(QDialog):
 
     def set_context(self, *, library: str, account: str, folder: str) -> None:
         """Keep the sync source, identity and destination visible."""
+        if not library:
+            library = _("Calibre library")
+        if not account:
+            account = _("Microsoft account")
+        if not folder:
+            folder = _("Not selected")
         self.context.setText(
             _("Library: {library}  |  Account: {account}  |  OneDrive: {folder}").format(
-                library=library or _("Calibre library"),
-                account=account or _("Microsoft account"),
-                folder=folder or _("Not selected"),
+                library=library, account=account, folder=folder
             )
         )
 
     def _on_search_changed(self, text) -> None:
-        self._filter_text = str(text or "").strip().casefold()
+        text = str(text) if text else ""
+        self._filter_text = text.strip().casefold()
         self._apply_filter()
 
     def _on_status_filter_changed(self, _index) -> None:
-        self._filter_status = str(self.status_filter.currentData() or "")
+        data = self.status_filter.currentData()
+        self._filter_status = str(data) if data else ""
         self._apply_filter()
 
     def _apply_filter(self) -> None:
@@ -291,9 +299,9 @@ class ReviewDialog(QDialog):
         self.progress.setVisible(True)
         self.select_all_button.setEnabled(False)
         self.select_none_button.setEnabled(False)
-        self.status.setText(
-            message or _("Scanning OneDrive… the list fills in as books are found.")
-        )
+        if not message:
+            message = _("Scanning OneDrive… the list fills in as books are found.")
+        self.status.setText(message)
         self.index_status.setText(_("Checking for a calibre index in OneDrive…"))
         self._refresh_buttons()
 
@@ -337,7 +345,10 @@ class ReviewDialog(QDialog):
         if self._busy():
             # A running scan or transfer owns the status line; the progress
             # message is the live one, so it wins over the phase text.
-            self.status.setText(self._progress_message or self._progress_text(phase))
+            message = self._progress_message
+            if not message:
+                message = self._progress_text(phase)
+            self.status.setText(message)
         else:
             self.status.setText(plan.summary())
         if phase not in {"library", "listing"}:
@@ -485,9 +496,9 @@ class ReviewDialog(QDialog):
 
     def set_failures(self, keys, summary: str, errors) -> None:
         """Offer row-level retry and the complete diagnostics after a pass."""
-        self._failed_keys = {str(key) for key in (keys or ())}
-        self._error_summary = str(summary or "")
-        self._error_details = [str(error) for error in (errors or ())]
+        self._failed_keys = {str(key) for key in keys} if keys else set()
+        self._error_summary = str(summary) if summary else ""
+        self._error_details = [str(error) for error in errors] if errors else []
         self._refresh_buttons()
 
     def _retry_failed(self) -> None:

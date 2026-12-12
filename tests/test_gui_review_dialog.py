@@ -5,7 +5,7 @@ from __future__ import annotations
 import types
 from dataclasses import replace
 
-from qt.core import QMessageBox, Qt
+from qt.core import QMessageBox, Qt, QTreeWidgetItem
 
 from onedrive_sync.common.index import BookIndex, IndexEntry
 from onedrive_sync.common.models import RemoteItem
@@ -777,3 +777,96 @@ def test_save_error_report_is_cancelled_with_or_without_diagnostics(monkeypatch,
     )
     dialog._save_error_report()
     assert asked == []
+
+
+# -- tolerant state handling ---------------------------------------------------
+
+
+def test_set_plan_tolerates_rows_that_are_not_in_the_tree():
+    """A rebuilt window may know a row before the tree does (or after it lost one)."""
+    dialog = ReviewDialog(plan())
+    upload = next(entry for entry in dialog.plan.entries if entry.status == "upload")
+    ghost = QTreeWidgetItem(["Ghost"])
+    dialog._items["ghost"] = ghost
+    dialog._items[upload.key] = QTreeWidgetItem(["Replaced"])
+
+    dialog.set_plan(plan(), "metadata")
+
+    # The never-attached row is forgotten without touching the tree.
+    assert "ghost" not in dialog._items
+    # The row whose item is missing from the tree stays where it is.
+    assert dialog.tree.topLevelItemCount() == len(dialog.plan.entries)
+    assert dialog.tree.indexOfTopLevelItem(ghost) == -1
+
+
+def test_selected_entries_skip_a_row_that_was_never_created():
+    dialog = ReviewDialog(plan())
+    upload = next(entry for entry in dialog.plan.entries if entry.status == "upload")
+    download = next(entry for entry in dialog.plan.entries if entry.status == "download")
+    dialog._items[download.key].setCheckState(0, Qt.CheckState.Unchecked)
+    dialog._items[upload.key].setCheckState(0, Qt.CheckState.Checked)
+    dialog.plan.entries.append(row_entry(book_id=9, status="checking"))
+
+    selected = dialog.selected_entries()
+
+    assert [entry.key for entry in selected] == [upload.key]
+
+
+def test_a_conflict_row_without_a_choice_widget_is_skipped():
+    entry = row_entry(status="conflict")
+    dialog = ReviewDialog(ReconcilePlan(entries=[entry]))
+    dialog._items[entry.key].setCheckState(0, Qt.CheckState.Checked)
+    dialog._resolutions.pop(entry.key)
+
+    assert dialog.selected_entries() == []
+
+
+def test_the_context_labels_fall_back_to_neutral_names():
+    dialog = ReviewDialog()
+    dialog.set_context(library="", account="", folder="")
+    text = dialog.context.text()
+
+    assert "Calibre library" in text
+    assert "Microsoft account" in text
+    assert "Not selected" in text
+
+    dialog.set_context(library="My Books", account="me@example.com", folder="/Books")
+    text = dialog.context.text()
+    assert "My Books" in text
+    assert "me@example.com" in text
+    assert "/Books" in text
+
+
+def test_a_search_change_with_a_falsy_payload_clears_the_filter():
+    dialog = ReviewDialog(plan())
+    dialog.search.setText("matched")
+    assert dialog._filter_text == "matched"
+
+    dialog._on_search_changed(None)
+    assert dialog._filter_text == ""
+
+
+def test_the_status_filter_falls_back_to_all_actions():
+    dialog = ReviewDialog(plan())
+    dialog.status_filter.setCurrentIndex(dialog.status_filter.findData("duplicate"))
+    assert dialog._filter_status == "duplicate"
+
+    # Back to "All actions": its payload is the empty string.
+    dialog.status_filter.setCurrentIndex(0)
+    assert dialog._filter_status == ""
+
+
+def test_start_scanning_uses_a_custom_message_when_given():
+    dialog = ReviewDialog()
+    dialog.start_scanning("Matching 12 books…")
+    assert dialog.status.text() == "Matching 12 books…"
+
+
+def test_a_transfer_snapshot_without_a_saved_line_falls_back_to_the_phase():
+    dialog = ReviewDialog(plan())
+    dialog.start_task("upload_all")
+    dialog._progress_message = ""
+
+    dialog.set_plan(plan(), "transfer")
+
+    assert "Transferring" in dialog.status.text()
