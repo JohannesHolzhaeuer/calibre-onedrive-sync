@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1](https://github.com/JohannesHolzhaeuer/calibre-onedrive-sync/compare/v0.9.0...v0.9.1) (2026-12-26)
+
+
+### Miscellaneous Chores
+
+* **deps-dev:** bump typescript from 7.0.2 to 7.1.2 ([#48](https://github.com/JohannesHolzhaeuer/calibre-onedrive-sync/issues/48)) ([3dc9cae](https://github.com/JohannesHolzhaeuer/calibre-onedrive-sync/commit/3dc9cae109ee0e7861204b25e15bbe4ffdf000a3))
+
 ## [0.9.0](https://github.com/JohannesHolzhaeuer/calibre-onedrive-sync/compare/v0.8.0...v0.9.0) (2026-12-12)
 
 
